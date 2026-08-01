@@ -1,0 +1,16 @@
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+data/
+data-*/
+
+.vscode/
+.idea/
+*.swp
+
+.DS_Store
