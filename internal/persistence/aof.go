@@ -24,11 +24,13 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
 	"verdis-go/internal/command"
 	"verdis-go/internal/resp"
+	"verdis-go/internal/store"
 )
 
 // AOF appends every write command to a log file in RESP format — the
@@ -37,6 +39,7 @@ import (
 // live traffic. No separate serialization format needed.
 type AOF struct {
 	mu     sync.Mutex
+	path   string
 	file   *os.File
 	writer *resp.Writer
 
@@ -72,6 +75,7 @@ func OpenAOF(path string, policy SyncPolicy) (*AOF, error) {
 		return nil, fmt.Errorf("persistence: opening AOF file: %w", err)
 	}
 	a := &AOF{
+		path:       path,
 		file:       f,
 		writer:     resp.NewWriter(f),
 		syncPolicy: policy,
@@ -123,7 +127,7 @@ func (a *AOF) syncLoop() {
 	}
 }
 
-// Close stops any background sync loop and closes the underlying file.
+// Close stops any background sync loop, fsyncs, and closes the file.
 func (a *AOF) Close() error {
 	if a.syncPolicy == SyncEverySecond {
 		close(a.stopCh)
@@ -131,7 +135,41 @@ func (a *AOF) Close() error {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	_ = a.file.Sync()
 	return a.file.Close()
+}
+
+// RewriteFromStore atomically replaces the AOF file with a compacted
+// snapshot of s (used when a replica completes a FULLRESYNC).
+func (a *AOF) RewriteFromStore(s *store.Store) error {
+	dir := filepath.Dir(a.path)
+	tmp, err := os.CreateTemp(dir, filepath.Base(a.path)+".rewrite-*")
+	if err != nil {
+		return fmt.Errorf("persistence: creating AOF rewrite temp file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	_ = tmp.Close()
+
+	if err := SaveRDB(tmpPath, s); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if err := os.Rename(tmpPath, a.path); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("persistence: replacing AOF: %w", err)
+	}
+	f, err := os.OpenFile(a.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return fmt.Errorf("persistence: reopening AOF after rewrite: %w", err)
+	}
+	_ = a.file.Close()
+	a.file = f
+	a.writer = resp.NewWriter(f)
+	return nil
 }
 
 // ReplayAOF reads every command logged at path and re-applies it via

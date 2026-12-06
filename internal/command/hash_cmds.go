@@ -41,6 +41,9 @@ func cmdHDel(ctx *Context, args []string) resp.Value {
 	if err != nil {
 		return wrongTypeOrErr(err)
 	}
+	if removed == 0 {
+		ctx.skipPropagate()
+	}
 	return resp.IntegerValue(int64(removed))
 }
 

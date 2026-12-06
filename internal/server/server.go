@@ -101,9 +101,9 @@ func (s *Server) ListenAndServe() error {
 			return nil
 		}
 		s.conns[conn] = struct{}{}
+		s.wg.Add(1)
 		s.mu.Unlock()
 
-		s.wg.Add(1)
 		c := newClient(conn, s)
 		go func() {
 			defer s.wg.Done()

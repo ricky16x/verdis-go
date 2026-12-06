@@ -94,7 +94,31 @@ func (c *client) handle() {
 			continue
 		}
 
+		if c.subscriber != nil {
+			switch name {
+			case "SUBSCRIBE":
+				c.handleSubscribe(argv[1:])
+			case "UNSUBSCRIBE":
+				c.handleUnsubscribe(argv[1:])
+			case "PING":
+				_ = c.write(resp.ArrayValue([]resp.Value{
+					resp.BulkStringValue("pong"),
+					resp.BulkStringValue(""),
+				}))
+			case "QUIT":
+				_ = c.write(resp.SimpleStringValue("OK"))
+				return
+			default:
+				_ = c.writeError("ERR only SUBSCRIBE / UNSUBSCRIBE / PING / QUIT are allowed in this context")
+			}
+			continue
+		}
+
 		switch name {
+		case "QUIT":
+			_ = c.write(resp.SimpleStringValue("OK"))
+			return
+
 		case "PSYNC":
 			c.handlePSYNC(argv)
 			return

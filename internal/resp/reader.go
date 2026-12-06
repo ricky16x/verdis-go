@@ -63,9 +63,9 @@ func (r *Reader) readValue(depth int) (Value, error) {
 		if err != nil {
 			return Value{}, err
 		}
-		if len(line) == 0 {
+		if len(strings.TrimSpace(line)) == 0 {
 			if depth == 0 {
-				// Ignore empty lines at top level (matches Redis telnet/inline behavior).
+				// Ignore empty or whitespace-only lines at top level.
 				continue
 			}
 			return Value{}, fmt.Errorf("resp: empty line where type byte expected")

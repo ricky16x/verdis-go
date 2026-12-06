@@ -55,10 +55,11 @@ func (b *Backlog) Write(data []byte) {
 	if len(data) >= b.size {
 		// data alone is bigger than the whole backlog — just keep the
 		// tail of it and treat the backlog as entirely overwritten.
+		origLen := int64(len(data))
 		data = data[len(data)-b.size:]
 		copy(b.buf, data)
-		b.writePos = len(data) % b.size
-		b.endOffset += int64(len(data))
+		b.writePos = 0
+		b.endOffset += origLen
 		b.startOffset = b.endOffset - int64(b.size)
 		b.full = true
 		return

@@ -35,12 +35,17 @@ type Context struct {
 	propName string
 	propArgs []string
 	hasProp  bool
+	skipProp bool
 }
 
 func (c *Context) setPropagate(name string, args []string) {
 	c.propName = name
 	c.propArgs = args
 	c.hasProp = true
+}
+
+func (c *Context) skipPropagate() {
+	c.skipProp = true
 }
 
 // Dispatcher holds the command name -> Handler table.
@@ -150,6 +155,7 @@ func (d *Dispatcher) Dispatch(ctx *Context, argv []string) resp.Value {
 	}
 
 	ctx.hasProp = false
+	ctx.skipProp = false
 	ctx.propName = ""
 	ctx.propArgs = nil
 
@@ -160,7 +166,7 @@ func (d *Dispatcher) Dispatch(ctx *Context, argv []string) resp.Value {
 	// replaying it on the replica would either error identically (harmless
 	// but noisy) or, worse, diverge if the replica's state differs
 	// slightly. Checking the reply type is a simple, effective guard.
-	if cmd.isWrite && reply.Type != resp.Error && ctx.Propagate != nil {
+	if cmd.isWrite && reply.Type != resp.Error && ctx.Propagate != nil && !ctx.skipProp {
 		if ctx.hasProp {
 			ctx.Propagate(ctx.propName, ctx.propArgs)
 		} else {

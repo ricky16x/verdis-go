@@ -132,6 +132,13 @@ func main() {
 		if *requirePass != "" {
 			repl.SetAuthPassword(*requirePass)
 		}
+		if aof != nil {
+			repl.SetOnFullResync(func() {
+				if err := aof.RewriteFromStore(s); err != nil {
+					log.Printf("main: rewriting replica AOF after full resync failed: %v", err)
+				}
+			})
+		}
 		repl.Start()
 		defer repl.Stop()
 		log.Printf("main: replicating from master at %s", *replicaOf)

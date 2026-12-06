@@ -31,6 +31,9 @@ func cmdDel(ctx *Context, args []string) resp.Value {
 			count++
 		}
 	}
+	if count == 0 {
+		ctx.skipPropagate()
+	}
 	return resp.IntegerValue(count)
 }
 
@@ -61,6 +64,7 @@ func cmdExpire(ctx *Context, args []string) resp.Value {
 			ctx.setPropagate("DEL", []string{key})
 			return resp.IntegerValue(1)
 		}
+		ctx.skipPropagate()
 		return resp.IntegerValue(0)
 	}
 	at := time.Now().Add(time.Duration(seconds) * time.Second)
@@ -68,6 +72,7 @@ func cmdExpire(ctx *Context, args []string) resp.Value {
 		ctx.setPropagate("PEXPIREAT", []string{key, strconv.FormatInt(at.UnixMilli(), 10)})
 		return resp.IntegerValue(1)
 	}
+	ctx.skipPropagate()
 	return resp.IntegerValue(0)
 }
 
@@ -84,11 +89,13 @@ func cmdPExpireAt(ctx *Context, args []string) resp.Value {
 			ctx.setPropagate("DEL", []string{key})
 			return resp.IntegerValue(1)
 		}
+		ctx.skipPropagate()
 		return resp.IntegerValue(0)
 	}
 	if ctx.Store.SetTTL(key, at) {
 		return resp.IntegerValue(1)
 	}
+	ctx.skipPropagate()
 	return resp.IntegerValue(0)
 }
 
@@ -116,6 +123,7 @@ func cmdPersist(ctx *Context, args []string) resp.Value {
 	if ctx.Store.Persist(key) {
 		return resp.IntegerValue(1)
 	}
+	ctx.skipPropagate()
 	return resp.IntegerValue(0)
 }
 

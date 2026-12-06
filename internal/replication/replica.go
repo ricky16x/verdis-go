@@ -1,6 +1,7 @@
 package replication
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net"
@@ -22,6 +23,8 @@ type Replica struct {
 
 	masterReplID string
 	lastOffset   int64
+	stopCtx      context.Context
+	stopCancel   context.CancelFunc
 	stopCh       chan struct{}
 	doneCh       chan struct{}
 }
@@ -29,12 +32,15 @@ type Replica struct {
 // NewReplica creates a Replica that will connect to masterAddr and apply
 // incoming commands via disp/ctx.
 func NewReplica(masterAddr string, disp *command.Dispatcher, ctx *command.Context) (*Replica, error) {
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	return &Replica{
 		masterAddr:   masterAddr,
 		disp:         disp,
 		ctx:          ctx,
 		masterReplID: "?",
 		lastOffset:   -1,
+		stopCtx:      stopCtx,
+		stopCancel:   stopCancel,
 		stopCh:       make(chan struct{}),
 		doneCh:       make(chan struct{}),
 	}, nil
@@ -57,6 +63,7 @@ func (r *Replica) Start() {
 }
 
 func (r *Replica) Stop() {
+	r.stopCancel()
 	close(r.stopCh)
 	<-r.doneCh
 }
@@ -97,11 +104,16 @@ func (r *Replica) runLoop() {
 }
 
 func (r *Replica) connectAndSync() (synced bool, err error) {
-	conn, err := net.Dial("tcp", r.masterAddr)
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	conn, err := dialer.DialContext(r.stopCtx, "tcp", r.masterAddr)
 	if err != nil {
 		return false, fmt.Errorf("dialing master: %w", err)
 	}
-	defer conn.Close()
+	stopWatch := context.AfterFunc(r.stopCtx, func() { _ = conn.Close() })
+	defer func() {
+		stopWatch()
+		_ = conn.Close()
+	}()
 
 	reader := resp.NewReader(conn)
 	writer := resp.NewWriter(conn)
