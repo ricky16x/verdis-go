@@ -2,11 +2,11 @@
 // Redis and Redis-compatible clients/servers to communicate over TCP.
 //
 // RESP has five core types, each identified by its first byte:
-//   +  Simple String   e.g. "+OK\r\n"
-//   -  Error           e.g. "-ERR unknown command\r\n"
-//   :  Integer         e.g. ":1000\r\n"
-//   $  Bulk String     e.g. "$5\r\nhello\r\n" (or "$-1\r\n" for null)
-//   *  Array           e.g. "*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n" (or "*-1\r\n" for null)
+//   - Simple String   e.g. "+OK\r\n"
+//   - Error           e.g. "-ERR unknown command\r\n"
+//     :  Integer         e.g. ":1000\r\n"
+//     $  Bulk String     e.g. "$5\r\nhello\r\n" (or "$-1\r\n" for null)
+//   - Array           e.g. "*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n" (or "*-1\r\n" for null)
 //
 // Client requests are always sent as an Array of Bulk Strings (the command
 // name plus its arguments). Server replies can be any of the five types.

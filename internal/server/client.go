@@ -1,11 +1,14 @@
 package server
 
 import (
+	"crypto/subtle"
 	"io"
 	"log"
 	"net"
+	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 
 	"verdis-go/internal/command"
 	"verdis-go/internal/pubsub"
@@ -13,46 +16,52 @@ import (
 	"verdis-go/internal/resp"
 )
 
-// client represents one connected TCP client for the lifetime of that
-// connection. A single client can be exactly one of three things over
-// its lifetime, decided by the first special command it sends (if any):
-//   - a normal command client (the common case)
-//   - a Pub/Sub subscriber (after SUBSCRIBE)
-//   - a replica (after PSYNC)
-//
-// Once a connection becomes a subscriber or a replica, it stays that way
-// for the rest of its life — this mirrors real Redis connection
-// semantics.
 type client struct {
-	conn   net.Conn
-	reader *resp.Reader
-	writer *resp.Writer
-	server *Server
-	ctx    *command.Context
+	conn          net.Conn
+	reader        *resp.Reader
+	writer        *resp.Writer
+	writeMu       sync.Mutex
+	server        *Server
+	ctx           *command.Context
+	authenticated bool
 
-	subscriber *pubsub.Subscriber // non-nil once this client has SUBSCRIBEd to anything
+	subscriber *pubsub.Subscriber
 }
 
 func newClient(conn net.Conn, s *Server) *client {
 	c := &client{
-		conn:   conn,
-		reader: resp.NewReader(conn),
-		writer: resp.NewWriter(conn),
-		server: s,
+		conn:          conn,
+		reader:        resp.NewReader(conn),
+		writer:        resp.NewWriter(conn),
+		server:        s,
+		authenticated: s.RequirePass == "",
 	}
 	c.ctx = &command.Context{
 		Store:     s.Store,
 		PubSub:    s.PubSub,
-		Propagate: s.propagate, // fans out to AOF + connected replicas; see server.go
+		Propagate: s.Propagate,
 	}
 	return c
 }
 
+func (c *client) write(v resp.Value) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.writer.Write(v)
+}
+
+func (c *client) writeError(msg string) error {
+	return c.write(resp.ErrorValue(msg))
+}
+
 // handle is the per-connection read loop, run in its own goroutine.
-// Returns (and the connection is closed) when the client disconnects or
-// a fatal protocol error occurs.
 func (c *client) handle() {
 	defer c.cleanup()
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("server: panic in client %s: %v\n%s", c.conn.RemoteAddr(), r, debug.Stack())
+		}
+	}()
 
 	for {
 		val, err := c.reader.Read()
@@ -65,18 +74,28 @@ func (c *client) handle() {
 
 		argv, err := val.AsStrings()
 		if err != nil || len(argv) == 0 {
-			c.writer.WriteError("ERR protocol error: expected command array")
+			_ = c.writeError("ERR protocol error: expected command array")
 			continue
 		}
 
 		name := strings.ToUpper(argv[0])
 
+		if name == "AUTH" {
+			c.handleAuth(argv[1:])
+			continue
+		}
+		if !c.authenticated {
+			_ = c.writeError("NOAUTH Authentication required.")
+			continue
+		}
+
+		if c.server.ReadOnly && c.server.Disp.IsWriteCommand(name) {
+			_ = c.writeError("READONLY You can't write against a read only replica.")
+			continue
+		}
+
 		switch name {
 		case "PSYNC":
-			// This connection is a replica requesting sync. Handle the
-			// handshake, then hand the connection off to the
-			// replication layer entirely — a replica connection never
-			// goes through normal command dispatch again.
 			c.handlePSYNC(argv)
 			return
 
@@ -90,7 +109,7 @@ func (c *client) handle() {
 
 		default:
 			reply := c.server.Disp.Dispatch(c.ctx, argv)
-			if err := c.writer.Write(reply); err != nil {
+			if err := c.write(reply); err != nil {
 				log.Printf("server: write error to %s: %v", c.conn.RemoteAddr(), err)
 				return
 			}
@@ -98,43 +117,57 @@ func (c *client) handle() {
 	}
 }
 
-// handlePSYNC runs the master-side sync handshake and, on success,
-// attaches this connection to the replication master for live
-// streaming. Requires the server to have been started with replication
-// enabled (Master != nil) — a server with no Master configured rejects
-// PSYNC outright.
+func (c *client) handleAuth(args []string) {
+	if len(args) != 1 {
+		_ = c.writeError("ERR wrong number of arguments for 'auth' command")
+		return
+	}
+	if c.server.RequirePass == "" {
+		_ = c.writeError("ERR Client sent AUTH, but no password is set")
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(args[0]), []byte(c.server.RequirePass)) == 1 {
+		c.authenticated = true
+		_ = c.write(resp.SimpleStringValue("OK"))
+		return
+	}
+	_ = c.writeError("WRONGPASS invalid username-password pair or user is disabled.")
+}
+
 func (c *client) handlePSYNC(argv []string) {
 	if c.server.Master == nil {
-		c.writer.WriteError("ERR this server is not configured as a replication master")
-		return
-	}
-	if len(argv) < 2 {
-		c.writer.WriteError("ERR PSYNC requires an offset argument")
-		return
-	}
-	requestedOffset, err := strconv.ParseInt(argv[1], 10, 64)
-	if err != nil {
-		c.writer.WriteError("ERR invalid offset")
+		_ = c.writeError("ERR this server is not configured as a replication master")
 		return
 	}
 
-	if err := replication.HandleSyncRequest(c.conn, c.server.Master, c.server.Store, c.server.rdbPath, requestedOffset); err != nil {
+	requestedReplID := "?"
+	var offsetArg string
+	switch {
+	case len(argv) >= 3:
+		requestedReplID = argv[1]
+		offsetArg = argv[2]
+	case len(argv) == 2:
+		offsetArg = argv[1]
+	default:
+		_ = c.writeError("ERR PSYNC requires an offset argument")
+		return
+	}
+
+	requestedOffset, err := strconv.ParseInt(offsetArg, 10, 64)
+	if err != nil {
+		_ = c.writeError("ERR invalid offset")
+		return
+	}
+
+	detach, err := replication.HandleSyncRequest(c.conn, c.server.Master, c.server.Store, c.server.Disp, requestedReplID, requestedOffset)
+	if err != nil {
 		log.Printf("server: sync handshake with %s failed: %v", c.conn.RemoteAddr(), err)
 		return
 	}
-
-	log.Printf("server: replica %s synced, attaching for live streaming", c.conn.RemoteAddr())
-	detach := c.server.Master.AttachReplica(c.conn)
 	defer detach()
 
-	// After the handshake, this connection's only job is to stay open
-	// so Master's per-replica writeLoop can keep writing to it. We
-	// still read from it (rather than blocking forever) so a closed
-	// connection is detected promptly instead of leaking a goroutine —
-	// real replicas periodically send REPLCONF ACK <offset> on this
-	// same connection to report progress, which isn't implemented here,
-	// so any read at all is treated as "keep waiting," and only a read
-	// error (disconnect) ends the loop.
+	log.Printf("server: replica %s synced, attaching for live streaming", c.conn.RemoteAddr())
+
 	buf := make([]byte, 1)
 	for {
 		if _, err := c.conn.Read(buf); err != nil {
@@ -143,13 +176,9 @@ func (c *client) handlePSYNC(argv []string) {
 	}
 }
 
-// handleSubscribe processes a SUBSCRIBE command, adding this client to
-// each named channel and — on the *first* SUBSCRIBE this connection has
-// ever issued — starting a background goroutine that forwards published
-// messages to the client as RESP push messages.
 func (c *client) handleSubscribe(channels []string) {
 	if len(channels) == 0 {
-		c.writer.WriteError("ERR SUBSCRIBE requires at least one channel")
+		_ = c.writeError("ERR SUBSCRIBE requires at least one channel")
 		return
 	}
 	if c.subscriber == nil {
@@ -157,53 +186,53 @@ func (c *client) handleSubscribe(channels []string) {
 		go c.forwardMessages()
 	}
 	for _, ch := range channels {
-		c.server.PubSub.Subscribe(c.subscriber, ch)
-		// Real Redis replies to each SUBSCRIBE with a push-style array:
-		// ["subscribe", channel, <total subscribed channel count>]. We
-		// approximate the count as "at least 1" per confirmation rather
-		// than tracking an exact per-client channel count, which is a
-		// minor simplification — good enough for clients that just want
-		// confirmation, not exact enough for a client relying on the
-		// count to know exactly how many channels it's on.
+		count := c.server.PubSub.Subscribe(c.subscriber, ch)
 		reply := resp.ArrayValue([]resp.Value{
 			resp.BulkStringValue("subscribe"),
 			resp.BulkStringValue(ch),
-			resp.IntegerValue(1),
+			resp.IntegerValue(int64(count)),
 		})
-		c.writer.Write(reply)
+		_ = c.write(reply)
 	}
 }
 
 func (c *client) handleUnsubscribe(channels []string) {
 	if c.subscriber == nil {
-		return // never subscribed to anything; nothing to do
+		return
 	}
 	if len(channels) == 0 {
-		c.server.PubSub.UnsubscribeAll(c.subscriber)
-		reply := resp.ArrayValue([]resp.Value{
-			resp.BulkStringValue("unsubscribe"),
-			resp.NullBulk(),
-			resp.IntegerValue(0),
-		})
-		c.writer.Write(reply)
+		removed := c.server.PubSub.UnsubscribeAll(c.subscriber)
+		if len(removed) == 0 {
+			reply := resp.ArrayValue([]resp.Value{
+				resp.BulkStringValue("unsubscribe"),
+				resp.NullBulk(),
+				resp.IntegerValue(0),
+			})
+			_ = c.write(reply)
+			return
+		}
+		for i, ch := range removed {
+			remaining := len(removed) - 1 - i
+			reply := resp.ArrayValue([]resp.Value{
+				resp.BulkStringValue("unsubscribe"),
+				resp.BulkStringValue(ch),
+				resp.IntegerValue(int64(remaining)),
+			})
+			_ = c.write(reply)
+		}
 		return
 	}
 	for _, ch := range channels {
-		c.server.PubSub.Unsubscribe(c.subscriber, ch)
+		count := c.server.PubSub.Unsubscribe(c.subscriber, ch)
 		reply := resp.ArrayValue([]resp.Value{
 			resp.BulkStringValue("unsubscribe"),
 			resp.BulkStringValue(ch),
-			resp.IntegerValue(0),
+			resp.IntegerValue(int64(count)),
 		})
-		c.writer.Write(reply)
+		_ = c.write(reply)
 	}
 }
 
-// forwardMessages runs for the lifetime of a subscriber connection,
-// relaying published messages from the subscriber's mailbox out over
-// the TCP connection as RESP push arrays: ["message", channel, payload].
-// Runs in its own goroutine so a slow client reading messages doesn't
-// block anything else — same pattern as the replication write loop.
 func (c *client) forwardMessages() {
 	for msg := range c.subscriber.Msgs {
 		reply := resp.ArrayValue([]resp.Value{
@@ -211,15 +240,16 @@ func (c *client) forwardMessages() {
 			resp.BulkStringValue(msg.Channel),
 			resp.BulkStringValue(msg.Payload),
 		})
-		if err := c.writer.Write(reply); err != nil {
-			return // connection is dead; cleanup() will handle unsubscribing
+		if err := c.write(reply); err != nil {
+			return
 		}
 	}
 }
 
 func (c *client) cleanup() {
 	if c.subscriber != nil {
-		c.server.PubSub.UnsubscribeAll(c.subscriber)
+		c.server.PubSub.RemoveSubscriber(c.subscriber)
 	}
-	c.conn.Close()
+	c.server.untrackConn(c.conn)
+	_ = c.conn.Close()
 }

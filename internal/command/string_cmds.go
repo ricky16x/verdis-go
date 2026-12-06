@@ -2,7 +2,9 @@ package command
 
 import (
 	"errors"
+	"math"
 	"strconv"
+	"strings"
 	"time"
 
 	"verdis-go/internal/resp"
@@ -21,22 +23,21 @@ func cmdGet(ctx *Context, args []string) resp.Value {
 	return resp.BulkStringValue(val)
 }
 
-// SET key value [EX seconds] [KEEPTTL]
-//
-// Only a small subset of real Redis SET's many option flags (NX, XX, EX,
-// PX, EXAT, PXAT, KEEPTTL, GET) is implemented here — EX and KEEPTTL —
-// since those cover the common cases (set with expiry, set preserving
-// existing expiry) without the combinatorial complexity of the full
-// option set. Worth naming as a deliberate scope cut, not an oversight.
+const maxExpireSeconds = math.MaxInt64 / int64(time.Second)
+
+// SET key value [EX seconds] [PXAT ms] [KEEPTTL]
 func cmdSet(ctx *Context, args []string) resp.Value {
 	key, val := args[0], args[1]
 	rest := args[2:]
 
 	keepTTL := false
-	var expireSeconds int64 = -1
+	hasEX := false
+	hasPXAT := false
+	var expiresAt time.Time
 
 	for i := 0; i < len(rest); i++ {
-		switch rest[i] {
+		opt := strings.ToUpper(rest[i])
+		switch opt {
 		case "EX":
 			if i+1 >= len(rest) {
 				return resp.ErrorValue("ERR syntax error")
@@ -45,7 +46,25 @@ func cmdSet(ctx *Context, args []string) resp.Value {
 			if err != nil {
 				return resp.ErrorValue("ERR value is not an integer or out of range")
 			}
-			expireSeconds = secs
+			if secs <= 0 || secs > maxExpireSeconds {
+				return resp.ErrorValue("ERR invalid expire time in 'set' command")
+			}
+			expiresAt = timeNowPlusSeconds(secs)
+			hasEX = true
+			i++
+		case "PXAT":
+			if i+1 >= len(rest) {
+				return resp.ErrorValue("ERR syntax error")
+			}
+			ms, err := strconv.ParseInt(rest[i+1], 10, 64)
+			if err != nil {
+				return resp.ErrorValue("ERR value is not an integer or out of range")
+			}
+			if ms <= 0 {
+				return resp.ErrorValue("ERR invalid expire time in 'set' command")
+			}
+			expiresAt = time.UnixMilli(ms)
+			hasPXAT = true
 			i++
 		case "KEEPTTL":
 			keepTTL = true
@@ -54,14 +73,21 @@ func cmdSet(ctx *Context, args []string) resp.Value {
 		}
 	}
 
+	if keepTTL && (hasEX || hasPXAT) {
+		return resp.ErrorValue("ERR syntax error")
+	}
+	if hasEX && hasPXAT {
+		return resp.ErrorValue("ERR syntax error")
+	}
+
 	switch {
 	case keepTTL:
 		ctx.Store.SetStringKeepTTL(key, val)
+	case hasEX || hasPXAT:
+		ctx.Store.SetStringWithTTL(key, val, expiresAt)
+		ctx.setPropagate("SET", []string{key, val, "PXAT", strconv.FormatInt(expiresAt.UnixMilli(), 10)})
 	default:
 		ctx.Store.SetString(key, val)
-		if expireSeconds >= 0 {
-			ctx.Store.SetTTL(key, timeNowPlusSeconds(expireSeconds))
-		}
 	}
 	return resp.SimpleStringValue("OK")
 }

@@ -20,20 +20,19 @@ import (
 type Server struct {
 	addr string
 
-	Store  *store.Store
-	Disp   *command.Dispatcher
-	PubSub *pubsub.Broker
+	Store       *store.Store
+	Disp        *command.Dispatcher
+	PubSub      *pubsub.Broker
+	AOF         *persistence.AOF // nil if AOF persistence is disabled
+	Master      *replication.Master
+	ReadOnly    bool
+	RequirePass string
 
-	AOF *persistence.AOF // nil if AOF persistence is disabled
-
-	// Master is non-nil if this server accepts replica connections
-	// (i.e. it's acting as a replication master). A server can be both
-	// "has an AOF" and "is a master" simultaneously — persistence and
-	// replication are independent, same as real Redis.
-	Master *replication.Master
-
-	rdbPath  string // where full-resync snapshots are staged
+	rdbPath  string
+	mu       sync.Mutex
 	listener net.Listener
+	conns    map[net.Conn]struct{}
+	closed   bool
 	stopCh   chan struct{}
 	wg       sync.WaitGroup
 }
@@ -49,8 +48,20 @@ func New(addr string, s *store.Store, disp *command.Dispatcher, ps *pubsub.Broke
 		AOF:     aof,
 		Master:  master,
 		rdbPath: rdbPath,
+		conns:   make(map[net.Conn]struct{}),
 		stopCh:  make(chan struct{}),
 	}
+}
+
+// Addr returns the listener's bound address, or the configured addr if
+// not yet listening.
+func (s *Server) Addr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.listener != nil {
+		return s.listener.Addr().String()
+	}
+	return s.addr
 }
 
 // ListenAndServe binds the TCP port and runs the accept loop until
@@ -60,8 +71,16 @@ func (s *Server) ListenAndServe() error {
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		ln.Close()
+		return nil
+	}
 	s.listener = ln
-	log.Printf("server: listening on %s", s.addr)
+	s.mu.Unlock()
+
+	log.Printf("server: listening on %s", ln.Addr().String())
 
 	for {
 		conn, err := ln.Accept()
@@ -75,6 +94,15 @@ func (s *Server) ListenAndServe() error {
 			}
 		}
 
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			conn.Close()
+			return nil
+		}
+		s.conns[conn] = struct{}{}
+		s.mu.Unlock()
+
 		s.wg.Add(1)
 		c := newClient(conn, s)
 		go func() {
@@ -84,23 +112,34 @@ func (s *Server) ListenAndServe() error {
 	}
 }
 
-// Shutdown closes the listener (causing ListenAndServe to return) and
-// waits for all in-flight client connections to finish their current
-// operation and exit.
+func (s *Server) untrackConn(conn net.Conn) {
+	s.mu.Lock()
+	delete(s.conns, conn)
+	s.mu.Unlock()
+}
+
+// Shutdown closes the listener and all active client connections, then
+// waits for all client goroutines to exit.
 func (s *Server) Shutdown() {
-	close(s.stopCh)
-	if s.listener != nil {
-		s.listener.Close()
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		close(s.stopCh)
+		if s.listener != nil {
+			_ = s.listener.Close()
+		}
+		for conn := range s.conns {
+			_ = conn.Close()
+		}
 	}
+	s.mu.Unlock()
+
 	s.wg.Wait()
 }
 
-// propagate is wired into every client's command.Context.Propagate. It
-// fans a successful write command out to whichever durability/
-// replication mechanisms are enabled: the AOF (if persistence is on)
+// Propagate fans a successful write command out to the AOF (if enabled)
 // and connected replicas (if this server is a replication master).
-// Either or both may be nil/disabled independently.
-func (s *Server) propagate(name string, args []string) {
+func (s *Server) Propagate(name string, args []string) {
 	if s.AOF != nil {
 		if err := s.AOF.Append(name, args); err != nil {
 			log.Printf("server: AOF append failed: %v", err)

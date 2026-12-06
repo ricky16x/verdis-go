@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"strings"
 )
 
 // Writer serializes Values to the RESP wire format. Used both for sending
@@ -32,11 +33,11 @@ func (w *Writer) Write(v Value) error {
 func (w *Writer) WriteNoFlush(v Value) error {
 	switch v.Type {
 	case SimpleString:
-		_, err := fmt.Fprintf(w.bw, "+%s\r\n", v.Str)
+		_, err := fmt.Fprintf(w.bw, "+%s\r\n", sanitizeLine(v.Str))
 		return err
 
 	case Error:
-		_, err := fmt.Fprintf(w.bw, "-%s\r\n", v.Str)
+		_, err := fmt.Fprintf(w.bw, "-%s\r\n", sanitizeLine(v.Str))
 		return err
 
 	case Integer:
@@ -75,12 +76,16 @@ func (w *Writer) Flush() error {
 	return w.bw.Flush()
 }
 
+func sanitizeLine(s string) string {
+	return strings.NewReplacer("\r", " ", "\n", " ").Replace(s)
+}
+
 // --- Convenience helpers -------------------------------------------------
 
 func (w *Writer) WriteSimpleString(s string) error { return w.Write(SimpleStringValue(s)) }
 func (w *Writer) WriteError(msg string) error      { return w.Write(ErrorValue(msg)) }
-func (w *Writer) WriteInteger(n int64) error        { return w.Write(IntegerValue(n)) }
-func (w *Writer) WriteBulkString(s string) error    { return w.Write(BulkStringValue(s)) }
-func (w *Writer) WriteNullBulk() error              { return w.Write(NullBulk()) }
-func (w *Writer) WriteArray(elems []Value) error    { return w.Write(ArrayValue(elems)) }
-func (w *Writer) WriteNullArray() error             { return w.Write(NullArray()) }
+func (w *Writer) WriteInteger(n int64) error       { return w.Write(IntegerValue(n)) }
+func (w *Writer) WriteBulkString(s string) error   { return w.Write(BulkStringValue(s)) }
+func (w *Writer) WriteNullBulk() error             { return w.Write(NullBulk()) }
+func (w *Writer) WriteArray(elems []Value) error   { return w.Write(ArrayValue(elems)) }
+func (w *Writer) WriteNullArray() error            { return w.Write(NullArray()) }

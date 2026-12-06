@@ -5,11 +5,11 @@ package command
 
 import (
 	"strings"
+	"sync"
 
 	"verdis-go/internal/pubsub"
-	"verdis-go/internal/store"
-
 	"verdis-go/internal/resp"
+	"verdis-go/internal/store"
 )
 
 // Handler processes one command's arguments (not including the command
@@ -31,11 +31,22 @@ type Context struct {
 	// replicas. Read-only commands never call this. A nil Propagate
 	// (e.g. a plain non-replicated server) is a safe no-op.
 	Propagate func(cmdName string, args []string)
+
+	propName string
+	propArgs []string
+	hasProp  bool
+}
+
+func (c *Context) setPropagate(name string, args []string) {
+	c.propName = name
+	c.propArgs = args
+	c.hasProp = true
 }
 
 // Dispatcher holds the command name -> Handler table.
 type Dispatcher struct {
 	handlers map[string]registeredCmd
+	writeMu  sync.Mutex // serializes write execution + propagation so apply order == AOF/replica order
 }
 
 type registeredCmd struct {
@@ -58,6 +69,7 @@ func NewDispatcher() *Dispatcher {
 	d.register("DEL", cmdDel, true, 1)
 	d.register("EXISTS", cmdExists, false, 1)
 	d.register("EXPIRE", cmdExpire, true, 2)
+	d.register("PEXPIREAT", cmdPExpireAt, true, 2)
 	d.register("TTL", cmdTTL, false, 1)
 	d.register("PERSIST", cmdPersist, true, 1)
 	d.register("KEYS", cmdKeys, false, 0)
@@ -126,11 +138,20 @@ func (d *Dispatcher) Dispatch(ctx *Context, argv []string) resp.Value {
 
 	cmd, ok := d.handlers[name]
 	if !ok {
-		return resp.Errorf("ERR unknown command '%s'", argv[0])
+		return resp.ErrorValue("ERR unknown command")
 	}
 	if len(args) < cmd.minArgs {
 		return resp.Errorf("ERR wrong number of arguments for '%s' command", name)
 	}
+
+	if cmd.isWrite {
+		d.writeMu.Lock()
+		defer d.writeMu.Unlock()
+	}
+
+	ctx.hasProp = false
+	ctx.propName = ""
+	ctx.propArgs = nil
 
 	reply := cmd.handler(ctx, args)
 
@@ -140,7 +161,11 @@ func (d *Dispatcher) Dispatch(ctx *Context, argv []string) resp.Value {
 	// but noisy) or, worse, diverge if the replica's state differs
 	// slightly. Checking the reply type is a simple, effective guard.
 	if cmd.isWrite && reply.Type != resp.Error && ctx.Propagate != nil {
-		ctx.Propagate(name, argv[1:])
+		if ctx.hasProp {
+			ctx.Propagate(ctx.propName, ctx.propArgs)
+		} else {
+			ctx.Propagate(name, argv[1:])
+		}
 	}
 
 	return reply
@@ -153,4 +178,12 @@ func (d *Dispatcher) Dispatch(ctx *Context, argv []string) resp.Value {
 func (d *Dispatcher) IsWriteCommand(name string) bool {
 	cmd, ok := d.handlers[strings.ToUpper(name)]
 	return ok && cmd.isWrite
+}
+
+// WithWriteLock executes fn while holding the dispatcher's write lock,
+// ensuring no write commands execute or propagate concurrently.
+func (d *Dispatcher) WithWriteLock(fn func()) {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+	fn()
 }

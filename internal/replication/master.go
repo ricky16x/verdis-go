@@ -2,6 +2,8 @@ package replication
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"io"
 	"sync"
 
@@ -14,84 +16,120 @@ import (
 // stream into the Backlog so briefly-disconnected replicas can catch up
 // without a full resync.
 type Master struct {
-	mu       sync.RWMutex
+	mu       sync.Mutex
+	replID   string
 	store    *store.Store
 	backlog  *Backlog
 	replicas map[uint64]*replicaHandle
 	nextID   uint64
 }
 
-// replicaHandle is the master's-eye view of one connected replica: an
-// outbound byte stream plus enough state to track how far behind it is.
+// replicaHandle is the master's-eye view of one connected replica.
 type replicaHandle struct {
-	id     uint64
-	w      io.Writer
-	sendCh chan []byte // buffered; writes to the replica happen off the
-	// critical path of Propagate so one slow replica
-	// can't stall writes to every other replica or
-	// to the master's own clients
-	closeCh chan struct{}
+	id        uint64
+	w         io.Writer
+	closer    io.Closer
+	sendCh    chan []byte
+	closeCh   chan struct{}
+	closeOnce sync.Once
+	startOnce sync.Once
+}
+
+func (h *replicaHandle) start() {
+	h.startOnce.Do(func() {
+		go h.writeLoop()
+	})
+}
+
+func (h *replicaHandle) close() {
+	h.closeOnce.Do(func() {
+		close(h.closeCh)
+		if h.closer != nil {
+			_ = h.closer.Close()
+		}
+	})
 }
 
 // NewMaster creates a Master backed by s, with a replication backlog of
-// backlogSize bytes.
+// backlogSize bytes and a fresh random replication ID.
 func NewMaster(s *store.Store, backlogSize int) *Master {
 	return &Master{
+		replID:   generateReplID(),
 		store:    s,
 		backlog:  NewBacklog(backlogSize),
 		replicas: make(map[uint64]*replicaHandle),
 	}
 }
 
-// AttachReplica registers a new replica connection for streaming. This
-// is called by the server layer after the initial full-sync handshake
-// (internal/replication/sync.go) has already sent the replica an RDB
-// snapshot — from this point on, the replica just needs the live write
-// stream. Returns a detach function the caller should run (typically via
-// defer) when the replica connection closes.
-func (m *Master) AttachReplica(w io.Writer) (detach func()) {
-	m.mu.Lock()
+func generateReplID() string {
+	var b [20]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// ReplID returns this master's replication ID.
+func (m *Master) ReplID() string {
+	return m.replID
+}
+
+// attachLocked registers a replica handle while m.mu is held. If startLoop
+// is true, writeLoop is started immediately; otherwise the caller must call
+// h.start() after finishing the handshake on w.
+func (m *Master) attachLocked(w io.Writer, startLoop bool) (*replicaHandle, func()) {
 	m.nextID++
 	id := m.nextID
+	var closer io.Closer
+	if c, ok := w.(io.Closer); ok {
+		closer = c
+	}
 	h := &replicaHandle{
 		id:      id,
 		w:       w,
-		sendCh:  make(chan []byte, 256),
+		closer:  closer,
+		sendCh:  make(chan []byte, 1024),
 		closeCh: make(chan struct{}),
 	}
 	m.replicas[id] = h
-	m.mu.Unlock()
+	if startLoop {
+		h.start()
+	}
 
-	go h.writeLoop()
-
-	return func() {
+	detach := func() {
 		m.mu.Lock()
 		delete(m.replicas, id)
 		m.mu.Unlock()
-		close(h.closeCh)
+		h.close()
 	}
+	return h, detach
 }
 
-// writeLoop drains sendCh and writes to the underlying connection. Runs
-// in its own goroutine per replica so a slow/stalled replica connection
-// only backs up its own channel, never blocks Propagate for anyone else.
+// AttachReplica registers a new replica connection for live streaming.
+func (m *Master) AttachReplica(w io.Writer) (detach func()) {
+	m.mu.Lock()
+	_, detach = m.attachLocked(w, true)
+	m.mu.Unlock()
+	return detach
+}
+
+// writeLoop drains sendCh and writes to the underlying connection.
 func (h *replicaHandle) writeLoop() {
 	for {
 		select {
 		case data := <-h.sendCh:
-			// Best-effort write; if it fails the connection is dead and
-			// the server layer's read loop will notice and call detach.
-			_, _ = h.w.Write(data)
+			if _, err := h.w.Write(data); err != nil {
+				h.close()
+				return
+			}
 		case <-h.closeCh:
 			return
 		}
 	}
 }
 
-// Propagate encodes name+args as a RESP command and sends it to every
-// attached replica, while also recording it in the backlog. This is the
-// function that gets wired into command.Context.Propagate by main.go —
-// every successful write command flows through here.
+// Propagate encodes name+args as a RESP command, appends it to the
+// backlog, and fans it out to every attached replica atomically under
+// m.mu so backlog and replica ordering cannot diverge. If a replica's
+// send buffer is full, that replica is disconnected so it will resync.
 func (m *Master) Propagate(name string, args []string) {
 	elems := make([]resp.Value, 0, len(args)+1)
 	elems = append(elems, resp.BulkStringValue(name))
@@ -100,50 +138,40 @@ func (m *Master) Propagate(name string, args []string) {
 	}
 	encoded := encodeRESP(resp.ArrayValue(elems))
 
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	m.backlog.Write(encoded)
 
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	for _, h := range m.replicas {
+	for id, h := range m.replicas {
 		select {
 		case h.sendCh <- encoded:
 		default:
-			// Replica's send buffer is full — it's falling badly behind.
-			// Drop this update for it rather than blocking every other
-			// replica/client waiting on this lock. The replica will be
-			// inconsistent until it reconnects and does a resync (partial
-			// if still within the backlog window, full otherwise) — this
-			// mirrors real Redis's behavior of eventually disconnecting a
-			// replica that can't keep up, rather than the master
-			// blocking indefinitely for it.
+			// Replica's send buffer is full — disconnect it so it will
+			// reconnect and resync rather than silently diverging.
+			delete(m.replicas, id)
+			h.close()
 		}
 	}
 }
 
-// ReplicaCount returns how many replicas are currently attached —
-// useful for dashboard/INFO-style introspection.
+// ReplicaCount returns how many replicas are currently attached.
 func (m *Master) ReplicaCount() int {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return len(m.replicas)
 }
 
-// BacklogOffset returns the current replication stream offset, which a
-// new replica needs as the starting point once its full sync completes.
+// BacklogOffset returns the current replication stream offset.
 func (m *Master) BacklogOffset() int64 {
 	return m.backlog.CurrentOffset()
 }
 
-// GetBacklogSince exposes the backlog's partial-resync lookup to the
-// sync handshake logic (sync.go).
+// GetBacklogSince exposes the backlog's partial-resync lookup.
 func (m *Master) GetBacklogSince(offset int64) (data []byte, ok bool) {
 	return m.backlog.GetSince(offset)
 }
 
-// encodeRESP serializes a single Value to its RESP wire bytes using an
-// in-memory buffer, so Propagate can hand identical bytes to both the
-// backlog and every replica's send channel without re-encoding per
-// destination.
 func encodeRESP(v resp.Value) []byte {
 	var buf bytes.Buffer
 	w := resp.NewWriter(&buf)

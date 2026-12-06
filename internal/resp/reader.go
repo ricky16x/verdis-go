@@ -2,32 +2,75 @@ package resp
 
 import (
 	"bufio"
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
 )
 
+const (
+	defaultMaxLineLen  = 64 * 1024        // 64 KiB
+	defaultMaxBulkLen  = 64 * 1024 * 1024 // 64 MiB
+	defaultMaxArrayLen = 1024 * 1024      // 1M elements
+	defaultMaxDepth    = 32
+)
+
 // Reader parses RESP values off a stream. It's used both for reading
 // client commands (server side) and for reading a master's replies
 // (replica side) — the wire format is identical in both directions.
 type Reader struct {
-	br *bufio.Reader
+	br          *bufio.Reader
+	bytesRead   int64
+	maxLineLen  int
+	maxBulkLen  int
+	maxArrayLen int
+	maxDepth    int
 }
 
 func NewReader(r io.Reader) *Reader {
-	return &Reader{br: bufio.NewReader(r)}
+	return &Reader{
+		br:          bufio.NewReader(r),
+		maxLineLen:  defaultMaxLineLen,
+		maxBulkLen:  defaultMaxBulkLen,
+		maxArrayLen: defaultMaxArrayLen,
+		maxDepth:    defaultMaxDepth,
+	}
+}
+
+// BytesRead returns the exact number of bytes consumed from the stream
+// by completed Read calls.
+func (r *Reader) BytesRead() int64 {
+	return r.bytesRead
 }
 
 // Read parses and returns the next complete RESP value from the stream.
 // It blocks until a full value has been read or an error/EOF occurs.
 func (r *Reader) Read() (Value, error) {
-	line, err := r.readLine()
-	if err != nil {
-		return Value{}, err
+	return r.readValue(0)
+}
+
+func (r *Reader) readValue(depth int) (Value, error) {
+	if depth >= r.maxDepth {
+		return Value{}, fmt.Errorf("resp: nesting depth %d exceeds maximum %d", depth, r.maxDepth)
 	}
-	if len(line) == 0 {
-		return Value{}, fmt.Errorf("resp: empty line where type byte expected")
+
+	var line string
+	for {
+		var err error
+		line, err = r.readLine()
+		if err != nil {
+			return Value{}, err
+		}
+		if len(line) == 0 {
+			if depth == 0 {
+				// Ignore empty lines at top level (matches Redis telnet/inline behavior).
+				continue
+			}
+			return Value{}, fmt.Errorf("resp: empty line where type byte expected")
+		}
+		break
 	}
 
 	typeByte := Type(line[0])
@@ -51,7 +94,7 @@ func (r *Reader) Read() (Value, error) {
 		return r.readBulkString(body)
 
 	case Array:
-		return r.readArray(body)
+		return r.readArray(body, depth)
 
 	default:
 		// Not a typed RESP line — this happens with "inline commands"
@@ -73,15 +116,50 @@ func (r *Reader) readBulkString(lengthField string) (Value, error) {
 	if n < 0 {
 		return Value{}, fmt.Errorf("resp: negative bulk string length %d", n)
 	}
-
-	buf := make([]byte, n+2) // +2 for trailing \r\n
-	if _, err := io.ReadFull(r.br, buf); err != nil {
-		return Value{}, fmt.Errorf("resp: reading bulk string body: %w", err)
+	if n > r.maxBulkLen {
+		return Value{}, fmt.Errorf("resp: bulk string length %d exceeds maximum %d", n, r.maxBulkLen)
 	}
-	return BulkStringValue(string(buf[:n])), nil
+
+	// Read in bounded chunks so a malformed header like "$67108864\r\n"
+	// followed by EOF doesn't allocate 64 MiB upfront.
+	var data []byte
+	if n > 0 {
+		const chunkSize = 64 * 1024
+		initCap := n
+		if initCap > chunkSize {
+			initCap = chunkSize
+		}
+		data = make([]byte, 0, initCap)
+		remaining := n
+		var chunk [chunkSize]byte
+		for remaining > 0 {
+			toRead := remaining
+			if toRead > chunkSize {
+				toRead = chunkSize
+			}
+			nr, err := io.ReadFull(r.br, chunk[:toRead])
+			r.bytesRead += int64(nr)
+			if err != nil {
+				return Value{}, fmt.Errorf("resp: reading bulk string body: %w", err)
+			}
+			data = append(data, chunk[:nr]...)
+			remaining -= nr
+		}
+	}
+
+	var crlf [2]byte
+	nr, err := io.ReadFull(r.br, crlf[:])
+	r.bytesRead += int64(nr)
+	if err != nil {
+		return Value{}, fmt.Errorf("resp: reading bulk string terminator: %w", err)
+	}
+	if crlf[0] != '\r' || crlf[1] != '\n' {
+		return Value{}, fmt.Errorf("resp: invalid bulk string terminator %q", string(crlf[:]))
+	}
+	return BulkStringValue(string(data)), nil
 }
 
-func (r *Reader) readArray(countField string) (Value, error) {
+func (r *Reader) readArray(countField string, depth int) (Value, error) {
 	n, err := strconv.Atoi(countField)
 	if err != nil {
 		return Value{}, fmt.Errorf("resp: invalid array length %q: %w", countField, err)
@@ -92,10 +170,17 @@ func (r *Reader) readArray(countField string) (Value, error) {
 	if n < 0 {
 		return Value{}, fmt.Errorf("resp: negative array length %d", n)
 	}
+	if n > r.maxArrayLen {
+		return Value{}, fmt.Errorf("resp: array length %d exceeds maximum %d", n, r.maxArrayLen)
+	}
 
-	elems := make([]Value, 0, n)
+	initCap := n
+	if initCap > 1024 {
+		initCap = 1024
+	}
+	elems := make([]Value, 0, initCap)
 	for i := 0; i < n; i++ {
-		v, err := r.Read()
+		v, err := r.readValue(depth + 1)
 		if err != nil {
 			return Value{}, fmt.Errorf("resp: reading array element %d: %w", i, err)
 		}
@@ -104,16 +189,36 @@ func (r *Reader) readArray(countField string) (Value, error) {
 	return ArrayValue(elems), nil
 }
 
-// readLine reads until \r\n and returns the line with the terminator
-// stripped.
+// readLine reads until \n (bounded by maxLineLen) and returns the line
+// with trailing \r\n (or \n) stripped.
 func (r *Reader) readLine() (string, error) {
-	line, err := r.br.ReadString('\n')
-	if err != nil {
+	var buf []byte
+	for {
+		frag, err := r.br.ReadSlice('\n')
+		r.bytesRead += int64(len(frag))
+		if len(buf)+len(frag) > r.maxLineLen {
+			return "", fmt.Errorf("resp: line length exceeds maximum %d", r.maxLineLen)
+		}
+		if err == nil {
+			var raw []byte
+			if len(buf) == 0 {
+				raw = frag
+			} else {
+				buf = append(buf, frag...)
+				raw = buf
+			}
+			raw = bytes.TrimRight(raw, "\r\n")
+			return string(raw), nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			buf = append(buf, frag...)
+			continue
+		}
+		if err == io.EOF && len(buf)+len(frag) > 0 {
+			return "", io.ErrUnexpectedEOF
+		}
 		return "", err
 	}
-	// Strip trailing \r\n (or just \n if a client is misbehaving).
-	line = strings.TrimRight(line, "\r\n")
-	return line, nil
 }
 
 // inlineCommand handles the plain-text protocol variant, e.g. typing

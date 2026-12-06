@@ -34,16 +34,18 @@ func (s *Store) HSet(key string, fields map[string]string) (created int, err err
 
 // HGet returns the value of field in the hash at key.
 func (s *Store) HGet(key, field string) (val string, ok bool, err error) {
-	e, exists := s.Get(key)
-	if !exists {
-		return "", false, nil
-	}
-	if e.Type != TypeHash {
-		return "", false, ErrWrongType
-	}
-	h := e.Value.(map[string]string)
-	v, ok := h[field]
-	return v, ok, nil
+	err = s.read(key, func(e *Entry) error {
+		if e == nil {
+			return nil
+		}
+		if e.Type != TypeHash {
+			return ErrWrongType
+		}
+		h := e.Value.(map[string]string)
+		val, ok = h[field]
+		return nil
+	})
+	return val, ok, err
 }
 
 // HDel removes one or more fields from the hash at key, returning how
@@ -76,82 +78,95 @@ func (s *Store) HDel(key string, fields ...string) (removed int, err error) {
 // HGetAll returns a copy of every field-value pair in the hash at key.
 // Returns nil if the key doesn't exist.
 func (s *Store) HGetAll(key string) (map[string]string, error) {
-	e, exists := s.Get(key)
-	if !exists {
-		return nil, nil
-	}
-	if e.Type != TypeHash {
-		return nil, ErrWrongType
-	}
-	h := e.Value.(map[string]string)
-	// Return a copy, not the live map — callers (command layer) must not
-	// be able to mutate the store's internal state without going through
-	// mutate() and its locking.
-	out := make(map[string]string, len(h))
-	for k, v := range h {
-		out[k] = v
-	}
-	return out, nil
+	var out map[string]string
+	err := s.read(key, func(e *Entry) error {
+		if e == nil {
+			return nil
+		}
+		if e.Type != TypeHash {
+			return ErrWrongType
+		}
+		h := e.Value.(map[string]string)
+		out = make(map[string]string, len(h))
+		for k, v := range h {
+			out[k] = v
+		}
+		return nil
+	})
+	return out, err
 }
 
 // HLen returns the number of fields in the hash at key, or 0 if it
 // doesn't exist.
 func (s *Store) HLen(key string) (int, error) {
-	e, exists := s.Get(key)
-	if !exists {
-		return 0, nil
-	}
-	if e.Type != TypeHash {
-		return 0, ErrWrongType
-	}
-	return len(e.Value.(map[string]string)), nil
+	var n int
+	err := s.read(key, func(e *Entry) error {
+		if e == nil {
+			return nil
+		}
+		if e.Type != TypeHash {
+			return ErrWrongType
+		}
+		n = len(e.Value.(map[string]string))
+		return nil
+	})
+	return n, err
 }
 
 // HExists reports whether field exists in the hash at key.
 func (s *Store) HExists(key, field string) (bool, error) {
-	e, exists := s.Get(key)
-	if !exists {
-		return false, nil
-	}
-	if e.Type != TypeHash {
-		return false, ErrWrongType
-	}
-	_, ok := e.Value.(map[string]string)[field]
-	return ok, nil
+	var ok bool
+	err := s.read(key, func(e *Entry) error {
+		if e == nil {
+			return nil
+		}
+		if e.Type != TypeHash {
+			return ErrWrongType
+		}
+		_, ok = e.Value.(map[string]string)[field]
+		return nil
+	})
+	return ok, err
 }
 
 // HKeys returns all field names in the hash at key.
 func (s *Store) HKeys(key string) ([]string, error) {
-	e, exists := s.Get(key)
-	if !exists {
-		return nil, nil
-	}
-	if e.Type != TypeHash {
-		return nil, ErrWrongType
-	}
-	h := e.Value.(map[string]string)
-	out := make([]string, 0, len(h))
-	for f := range h {
-		out = append(out, f)
-	}
-	return out, nil
+	var out []string
+	err := s.read(key, func(e *Entry) error {
+		if e == nil {
+			return nil
+		}
+		if e.Type != TypeHash {
+			return ErrWrongType
+		}
+		h := e.Value.(map[string]string)
+		out = make([]string, 0, len(h))
+		for f := range h {
+			out = append(out, f)
+		}
+		return nil
+	})
+	return out, err
 }
 
 // HVals returns all values in the hash at key (no guaranteed order,
 // matching Go map iteration and real Redis's hash field ordering, which
 // is also not guaranteed).
 func (s *Store) HVals(key string) ([]string, error) {
-	e, exists := s.Get(key)
-	if !exists {
-		return nil, nil
-	}
-	if e.Type != TypeHash {
-		return nil, ErrWrongType
-	}
-	h := e.Value.(map[string]string)
-	out := make([]string, 0, len(h))
-	for _, v := range h {
-		out = append(out, v)
-	}
-	return out, nil
+	var out []string
+	err := s.read(key, func(e *Entry) error {
+		if e == nil {
+			return nil
+		}
+		if e.Type != TypeHash {
+			return ErrWrongType
+		}
+		h := e.Value.(map[string]string)
+		out = make([]string, 0, len(h))
+		for _, v := range h {
+			out = append(out, v)
+		}
+		return nil
+	})
+	return out, err
 }

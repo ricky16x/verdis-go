@@ -2,20 +2,25 @@ package store
 
 import (
 	"strconv"
+	"time"
 )
 
 // GetString returns the string value at key. ok is false if the key
 // doesn't exist/expired, or err is ErrWrongType if key holds a non-string
 // value (e.g. a list created via LPUSH).
 func (s *Store) GetString(key string) (val string, ok bool, err error) {
-	e, exists := s.Get(key)
-	if !exists {
-		return "", false, nil
-	}
-	if e.Type != TypeString {
-		return "", false, ErrWrongType
-	}
-	return e.Value.(string), true, nil
+	err = s.read(key, func(e *Entry) error {
+		if e == nil {
+			return nil
+		}
+		if e.Type != TypeString {
+			return ErrWrongType
+		}
+		val = e.Value.(string)
+		ok = true
+		return nil
+	})
+	return val, ok, err
 }
 
 // SetString sets key to val, overwriting whatever was there before
@@ -23,6 +28,12 @@ func (s *Store) GetString(key string) (val string, ok bool, err error) {
 // caller re-applies one, matching real Redis SET semantics).
 func (s *Store) SetString(key, val string) {
 	s.set(key, &Entry{Type: TypeString, Value: val})
+}
+
+// SetStringWithTTL atomically sets key to val with the given expiration
+// time, avoiding any window where the key exists without a TTL.
+func (s *Store) SetStringWithTTL(key, val string, expiresAt time.Time) {
+	s.set(key, &Entry{Type: TypeString, Value: val, ExpiresAt: expiresAt})
 }
 
 // SetStringKeepTTL is like SetString but preserves any existing
@@ -59,14 +70,18 @@ func (s *Store) Append(key, val string) (newLen int, err error) {
 // StrLen returns the length of the string at key, or 0 if it doesn't
 // exist (matching real Redis STRLEN behavior on missing keys).
 func (s *Store) StrLen(key string) (int, error) {
-	e, exists := s.Get(key)
-	if !exists {
-		return 0, nil
-	}
-	if e.Type != TypeString {
-		return 0, ErrWrongType
-	}
-	return len(e.Value.(string)), nil
+	var n int
+	err := s.read(key, func(e *Entry) error {
+		if e == nil {
+			return nil
+		}
+		if e.Type != TypeString {
+			return ErrWrongType
+		}
+		n = len(e.Value.(string))
+		return nil
+	})
+	return n, err
 }
 
 // Incr atomically increments the integer value at key by delta,

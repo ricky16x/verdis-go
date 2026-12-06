@@ -60,46 +60,56 @@ func (s *Store) SRem(key string, members ...string) (removed int, err error) {
 
 // SIsMember reports whether member is in the set at key.
 func (s *Store) SIsMember(key, member string) (bool, error) {
-	e, exists := s.Get(key)
-	if !exists {
-		return false, nil
-	}
-	if e.Type != TypeSet {
-		return false, ErrWrongType
-	}
-	_, ok := e.Value.(map[string]struct{})[member]
-	return ok, nil
+	var ok bool
+	err := s.read(key, func(e *Entry) error {
+		if e == nil {
+			return nil
+		}
+		if e.Type != TypeSet {
+			return ErrWrongType
+		}
+		_, ok = e.Value.(map[string]struct{})[member]
+		return nil
+	})
+	return ok, err
 }
 
 // SMembers returns all members of the set at key, in no particular
 // order (matching Go map iteration and real Redis's unordered SMEMBERS).
 func (s *Store) SMembers(key string) ([]string, error) {
-	e, exists := s.Get(key)
-	if !exists {
-		return nil, nil
-	}
-	if e.Type != TypeSet {
-		return nil, ErrWrongType
-	}
-	set := e.Value.(map[string]struct{})
-	out := make([]string, 0, len(set))
-	for m := range set {
-		out = append(out, m)
-	}
-	return out, nil
+	var out []string
+	err := s.read(key, func(e *Entry) error {
+		if e == nil {
+			return nil
+		}
+		if e.Type != TypeSet {
+			return ErrWrongType
+		}
+		set := e.Value.(map[string]struct{})
+		out = make([]string, 0, len(set))
+		for m := range set {
+			out = append(out, m)
+		}
+		return nil
+	})
+	return out, err
 }
 
 // SCard returns the number of members in the set at key, or 0 if it
 // doesn't exist.
 func (s *Store) SCard(key string) (int, error) {
-	e, exists := s.Get(key)
-	if !exists {
-		return 0, nil
-	}
-	if e.Type != TypeSet {
-		return 0, ErrWrongType
-	}
-	return len(e.Value.(map[string]struct{})), nil
+	var n int
+	err := s.read(key, func(e *Entry) error {
+		if e == nil {
+			return nil
+		}
+		if e.Type != TypeSet {
+			return ErrWrongType
+		}
+		n = len(e.Value.(map[string]struct{}))
+		return nil
+	})
+	return n, err
 }
 
 // --- Set algebra ---------------------------------------------------------
@@ -119,19 +129,23 @@ func (s *Store) SCard(key string) (int, error) {
 // getSetCopy fetches a copy of the set at key (empty set if the key
 // doesn't exist), or returns ErrWrongType if key holds a non-set value.
 func (s *Store) getSetCopy(key string) (map[string]struct{}, error) {
-	e, exists := s.Get(key)
-	if !exists {
-		return map[string]struct{}{}, nil
-	}
-	if e.Type != TypeSet {
-		return nil, ErrWrongType
-	}
-	src := e.Value.(map[string]struct{})
-	out := make(map[string]struct{}, len(src))
-	for m := range src {
-		out[m] = struct{}{}
-	}
-	return out, nil
+	var out map[string]struct{}
+	err := s.read(key, func(e *Entry) error {
+		if e == nil {
+			out = map[string]struct{}{}
+			return nil
+		}
+		if e.Type != TypeSet {
+			return ErrWrongType
+		}
+		src := e.Value.(map[string]struct{})
+		out = make(map[string]struct{}, len(src))
+		for m := range src {
+			out[m] = struct{}{}
+		}
+		return nil
+	})
+	return out, err
 }
 
 // SInter returns the intersection of the sets at the given keys: members

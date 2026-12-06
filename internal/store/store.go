@@ -107,14 +107,19 @@ func (sh *shard) getLive(key string, now time.Time) (*Entry, bool) {
 	return e, true
 }
 
-// Get returns the raw Entry for key, or (nil, false) if it doesn't exist
-// or has expired. Type-specific packages (strings.go, lists.go, ...)
-// build on this and assert Entry.Value to their expected concrete type.
-func (s *Store) Get(key string) (*Entry, bool) {
+// read runs fn with a shared read lock on key's shard and the live
+// Entry (or nil if absent or expired). All read operations on store
+// entries must go through read so the shard RLock is held while
+// inspecting or copying mutable values (maps, lists, Entry fields).
+func (s *Store) read(key string, fn func(e *Entry) error) error {
 	sh := s.shardFor(key)
 	sh.mu.RLock()
 	defer sh.mu.RUnlock()
-	return sh.getLive(key, time.Now())
+	e, ok := sh.getLive(key, time.Now())
+	if !ok {
+		return fn(nil)
+	}
+	return fn(e)
 }
 
 // set installs an entry for key, replacing whatever was there before
@@ -172,8 +177,77 @@ func (s *Store) Delete(key string) bool {
 
 // Exists reports whether key is present and not expired.
 func (s *Store) Exists(key string) bool {
-	_, ok := s.Get(key)
-	return ok
+	var exists bool
+	_ = s.read(key, func(e *Entry) error {
+		exists = e != nil
+		return nil
+	})
+	return exists
+}
+
+// Flush removes all keys from every shard.
+func (s *Store) Flush() {
+	for _, sh := range s.shards {
+		sh.mu.Lock()
+		sh.data = make(map[string]*Entry)
+		sh.mu.Unlock()
+	}
+}
+
+// EntrySnapshot is a race-free, point-in-time copy of a single live
+// key's value and expiration metadata, used by RDB snapshotting.
+type EntrySnapshot struct {
+	Key       string
+	Type      DataType
+	StrVal    string
+	ListVal   []string
+	HashVal   map[string]string
+	SetVal    []string
+	ExpiresAt time.Time
+}
+
+// Snapshot returns a race-free copy of all live entries across all
+// shards. Each shard is read-locked only long enough to copy its live
+// entries.
+func (s *Store) Snapshot() []EntrySnapshot {
+	now := time.Now()
+	var out []EntrySnapshot
+	for _, sh := range s.shards {
+		sh.mu.RLock()
+		for k, e := range sh.data {
+			if e.hasExpired(now) {
+				continue
+			}
+			snap := EntrySnapshot{
+				Key:       k,
+				Type:      e.Type,
+				ExpiresAt: e.ExpiresAt,
+			}
+			switch e.Type {
+			case TypeString:
+				snap.StrVal = e.Value.(string)
+			case TypeList:
+				snap.ListVal = e.Value.(*list).toSlice()
+			case TypeHash:
+				src := e.Value.(map[string]string)
+				cp := make(map[string]string, len(src))
+				for fk, fv := range src {
+					cp[fk] = fv
+				}
+				snap.HashVal = cp
+			case TypeSet:
+				src := e.Value.(map[string]struct{})
+				cp := make([]string, 0, len(src))
+				for m := range src {
+					cp = append(cp, m)
+				}
+				snap.SetVal = cp
+			}
+			out = append(out, snap)
+		}
+		sh.mu.RUnlock()
+	}
+	return out
 }
 
 // Keys returns a snapshot of all live (non-expired) keys in the store.

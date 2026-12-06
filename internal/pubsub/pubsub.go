@@ -24,8 +24,15 @@ type Message struct {
 // per connection that issues SUBSCRIBE, reads from Msgs in a loop, and
 // writes each Message out as a RESP push message.
 type Subscriber struct {
-	id   uint64
-	Msgs chan Message
+	id        uint64
+	Msgs      chan Message
+	closeOnce sync.Once
+}
+
+func (s *Subscriber) close() {
+	s.closeOnce.Do(func() {
+		close(s.Msgs)
+	})
 }
 
 // Broker tracks which subscribers are listening on which channels.
@@ -50,20 +57,21 @@ func (b *Broker) NewSubscriber() *Subscriber {
 	return &Subscriber{id: b.nextID, Msgs: make(chan Message, 64)}
 }
 
-// Subscribe adds sub to channel's subscriber set. Safe to call multiple
-// times for different channels with the same Subscriber (a client can
-// SUBSCRIBE to several channels at once).
-func (b *Broker) Subscribe(sub *Subscriber, channel string) {
+// Subscribe adds sub to channel's subscriber set and returns the total
+// number of channels sub is now subscribed to.
+func (b *Broker) Subscribe(sub *Subscriber, channel string) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.channels[channel] == nil {
 		b.channels[channel] = make(map[uint64]*Subscriber)
 	}
 	b.channels[channel][sub.id] = sub
+	return b.countForSubLocked(sub.id)
 }
 
-// Unsubscribe removes sub from channel's subscriber set.
-func (b *Broker) Unsubscribe(sub *Subscriber, channel string) {
+// Unsubscribe removes sub from channel's subscriber set and returns the
+// remaining number of channels sub is subscribed to.
+func (b *Broker) Unsubscribe(sub *Subscriber, channel string) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if subs, ok := b.channels[channel]; ok {
@@ -72,12 +80,30 @@ func (b *Broker) Unsubscribe(sub *Subscriber, channel string) {
 			delete(b.channels, channel)
 		}
 	}
+	return b.countForSubLocked(sub.id)
 }
 
-// UnsubscribeAll removes sub from every channel it's subscribed to —
-// called when a client disconnects, so it doesn't leak a dead
-// subscriber entry forever.
-func (b *Broker) UnsubscribeAll(sub *Subscriber) {
+// UnsubscribeAll removes sub from every channel it's subscribed to and
+// returns the list of channel names it was removed from.
+func (b *Broker) UnsubscribeAll(sub *Subscriber) []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var removed []string
+	for channel, subs := range b.channels {
+		if _, ok := subs[sub.id]; ok {
+			delete(subs, sub.id)
+			removed = append(removed, channel)
+			if len(subs) == 0 {
+				delete(b.channels, channel)
+			}
+		}
+	}
+	return removed
+}
+
+// RemoveSubscriber unsubscribes sub from all channels and closes its
+// Msgs channel so its forwarding goroutine can exit cleanly.
+func (b *Broker) RemoveSubscriber(sub *Subscriber) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for channel, subs := range b.channels {
@@ -88,6 +114,17 @@ func (b *Broker) UnsubscribeAll(sub *Subscriber) {
 			}
 		}
 	}
+	sub.close()
+}
+
+func (b *Broker) countForSubLocked(id uint64) int {
+	count := 0
+	for _, subs := range b.channels {
+		if _, ok := subs[id]; ok {
+			count++
+		}
+	}
+	return count
 }
 
 // Publish delivers message to every subscriber of channel, returning how

@@ -22,6 +22,7 @@ package persistence
 import (
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"sync"
 	"time"
@@ -154,17 +155,31 @@ func ReplayAOF(path string, disp *command.Dispatcher, ctx *command.Context) (com
 	}
 
 	reader := resp.NewReader(f)
+	var validOffset int64
 	for {
 		val, rerr := reader.Read()
 		if rerr == io.EOF {
 			break
 		}
 		if rerr != nil {
-			return commandsApplied, fmt.Errorf("persistence: AOF replay stopped at command %d: %w", commandsApplied, rerr)
+			// A crash mid-write leaves a torn tail at the end of the AOF.
+			// Truncate back to the last complete command and continue,
+			// matching real Redis's default aof-load-truncated behavior.
+			log.Printf("persistence: truncating torn AOF tail at offset %d: %v", validOffset, rerr)
+			f.Close()
+			if terr := os.Truncate(path, validOffset); terr != nil {
+				return commandsApplied, fmt.Errorf("persistence: truncating torn AOF at %d: %w", validOffset, terr)
+			}
+			return commandsApplied, nil
 		}
 		argv, serr := val.AsStrings()
 		if serr != nil {
-			return commandsApplied, fmt.Errorf("persistence: malformed AOF entry at command %d: %w", commandsApplied, serr)
+			log.Printf("persistence: truncating malformed AOF tail at offset %d: %v", validOffset, serr)
+			f.Close()
+			if terr := os.Truncate(path, validOffset); terr != nil {
+				return commandsApplied, fmt.Errorf("persistence: truncating malformed AOF at %d: %w", validOffset, terr)
+			}
+			return commandsApplied, nil
 		}
 		reply := disp.Dispatch(ctx, argv)
 		if reply.Type == resp.Error {
@@ -174,6 +189,7 @@ func ReplayAOF(path string, disp *command.Dispatcher, ctx *command.Context) (com
 			// surfacing loudly rather than silently ignoring.
 			return commandsApplied, fmt.Errorf("persistence: AOF replay command %d (%v) failed: %s", commandsApplied, argv, reply.Str)
 		}
+		validOffset = reader.BytesRead()
 		commandsApplied++
 	}
 	return commandsApplied, nil

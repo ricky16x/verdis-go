@@ -4,89 +4,73 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"time"
 
 	"verdis-go/internal/command"
 	"verdis-go/internal/resp"
 	"verdis-go/internal/store"
 )
 
-// RDB implements point-in-time snapshotting: dump the entire current
-// keyspace to a file in one pass, and reload it later to reconstruct
-// state instantly (no command replay needed, just "read the data back").
-//
-// Format choice: rather than inventing a custom binary layout (which is
-// what real Redis actually does, and is meaningfully more compact), this
-// snapshot is encoded using the *same* RESP command format as the AOF —
-// one write command per key representing its final value, followed by
-// an EXPIRE if the key has a TTL. This is a deliberate simplicity
-// tradeoff: it reuses the exact same resp.Reader/Writer and
-// command.Dispatcher infrastructure as AOF replay, so there's no second
-// parser to write or maintain. The real architectural difference from
-// AOF isn't the wire format, it's what gets written: AOF logs every
-// write as it happens (history), RDB logs only the final state of each
-// key once (a compacted snapshot) — so RDB is always small and fast to
-// load regardless of how much write history led to that state, which is
-// the actual property that matters for fast restarts and replica
-// full-sync.
+// SaveRDB writes a point-in-time snapshot of s to path atomically via a
+// unique temp file + rename.
 func SaveRDB(path string, s *store.Store) error {
-	tmpPath := path + ".tmp"
-	f, err := os.Create(tmpPath)
+	return SaveSnapshotRDB(path, s.Snapshot())
+}
+
+// SaveSnapshotRDB writes a pre-captured Snapshot to path atomically via
+// a unique temp file + rename.
+func SaveSnapshotRDB(path string, entries []store.EntrySnapshot) error {
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	f, err := os.CreateTemp(dir, base+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("persistence: creating RDB temp file: %w", err)
 	}
+	tmpPath := f.Name()
 
 	w := resp.NewWriter(f)
-	keys := s.Keys()
+	now := time.Now()
 
-	for _, key := range keys {
-		e, ok := s.Get(key)
-		if !ok {
-			continue // expired between Keys() and Get() — skip, harmless
+	for _, snap := range entries {
+		if !snap.ExpiresAt.IsZero() && !snap.ExpiresAt.After(now) {
+			continue
 		}
 
 		var writeErr error
-		switch e.Type {
+		switch snap.Type {
 		case store.TypeString:
-			val, ok, err := s.GetString(key)
-			if err == nil && ok {
-				writeErr = writeCommand(w, "SET", key, val)
-			}
+			writeErr = writeCommand(w, "SET", snap.Key, snap.StrVal)
 		case store.TypeList:
-			vals, err := s.LRange(key, 0, -1)
-			if err == nil && len(vals) > 0 {
-				writeErr = writeCommand(w, "RPUSH", append([]string{key}, vals...)...)
+			if len(snap.ListVal) > 0 {
+				writeErr = writeCommand(w, "RPUSH", append([]string{snap.Key}, snap.ListVal...)...)
 			}
 		case store.TypeHash:
-			fields, err := s.HGetAll(key)
-			if err == nil && len(fields) > 0 {
-				args := []string{key}
-				for f, v := range fields {
-					args = append(args, f, v)
+			if len(snap.HashVal) > 0 {
+				args := make([]string, 0, 1+len(snap.HashVal)*2)
+				args = append(args, snap.Key)
+				for fk, fv := range snap.HashVal {
+					args = append(args, fk, fv)
 				}
 				writeErr = writeCommand(w, "HSET", args...)
 			}
 		case store.TypeSet:
-			members, err := s.SMembers(key)
-			if err == nil && len(members) > 0 {
-				writeErr = writeCommand(w, "SADD", append([]string{key}, members...)...)
+			if len(snap.SetVal) > 0 {
+				writeErr = writeCommand(w, "SADD", append([]string{snap.Key}, snap.SetVal...)...)
 			}
 		}
 		if writeErr != nil {
 			f.Close()
 			os.Remove(tmpPath)
-			return fmt.Errorf("persistence: writing RDB entry for key %q: %w", key, writeErr)
+			return fmt.Errorf("persistence: writing RDB entry for key %q: %w", snap.Key, writeErr)
 		}
 
-		// Preserve TTL, if any, as a trailing EXPIRE for this key.
-		if ttl, hasTTL, exists := s.TTL(key); exists && hasTTL {
-			secs := int64(ttl.Seconds())
-			if secs < 1 {
-				secs = 1 // don't write EXPIRE 0 for a key that's about to expire anyway
-			}
-			if err := writeCommand(w, "EXPIRE", key, fmt.Sprintf("%d", secs)); err != nil {
+		if !snap.ExpiresAt.IsZero() {
+			ms := snap.ExpiresAt.UnixMilli()
+			if err := writeCommand(w, "PEXPIREAT", snap.Key, fmt.Sprintf("%d", ms)); err != nil {
 				f.Close()
 				os.Remove(tmpPath)
-				return fmt.Errorf("persistence: writing RDB TTL for key %q: %w", key, err)
+				return fmt.Errorf("persistence: writing RDB TTL for key %q: %w", snap.Key, err)
 			}
 		}
 	}
@@ -106,11 +90,8 @@ func SaveRDB(path string, s *store.Store) error {
 		return fmt.Errorf("persistence: closing RDB temp file: %w", err)
 	}
 
-	// Atomic rename: readers/loaders only ever see either the old
-	// complete file or the new complete file, never a half-written one —
-	// important since this can run while the server is live (background
-	// save), and a crash mid-write must never leave a corrupt RDB behind.
 	if err := os.Rename(tmpPath, path); err != nil {
+		os.Remove(tmpPath)
 		return fmt.Errorf("persistence: finalizing RDB (rename): %w", err)
 	}
 	return nil

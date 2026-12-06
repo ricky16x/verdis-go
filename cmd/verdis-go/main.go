@@ -31,13 +31,14 @@ func main() {
 	// in the repo root exists as a human-readable reference for what a
 	// real deployment's settings would look like, not something this
 	// binary actually reads.
-	addr := flag.String("addr", ":6379", "TCP address to listen on")
+	addr := flag.String("addr", "127.0.0.1:6379", "TCP address to listen on")
 	dataDir := flag.String("data-dir", "./data", "directory for AOF/RDB files")
 	enableAOF := flag.Bool("aof", true, "enable append-only file persistence")
 	aofSyncPolicy := flag.String("aof-fsync", "everysec", "AOF fsync policy: always|everysec|never")
 	loadRDBOnStart := flag.Bool("load-rdb", true, "load data/dump.rdb on startup if present")
 	asMaster := flag.Bool("master", false, "accept replica connections on this server")
 	replicaOf := flag.String("replicaof", "", "address of a master to replicate from, e.g. 127.0.0.1:6379 (leave empty to run standalone)")
+	requirePass := flag.String("requirepass", "", "optional password required via AUTH")
 	expirySweep := flag.Duration("expiry-sweep", 100*time.Millisecond, "active expiration sweep interval")
 	flag.Parse()
 
@@ -54,16 +55,8 @@ func main() {
 
 	// --- Active expiration sweeper --------------------------------------
 	sweeper := expiry.NewSweeper(s, *expirySweep)
-	sweeper.Start()
-	defer sweeper.Stop()
 
 	// --- Load existing state before accepting any connections -----------
-	// Order matters: RDB first (fast bulk load of a snapshot), then AOF
-	// (replays whatever writes happened after that snapshot was taken).
-	// Both use a bootstrapCtx with a nil Propagate, per the safety rule
-	// in persistence/aof.go and persistence/rdb.go — loading must never
-	// re-trigger propagation to an AOF that's still being read, or to
-	// replicas that don't exist yet.
 	bootstrapCtx := &command.Context{Store: s, PubSub: broker, Propagate: nil}
 
 	if *loadRDBOnStart {
@@ -94,34 +87,50 @@ func main() {
 		if err != nil {
 			log.Fatalf("main: opening AOF for writing: %v", err)
 		}
-		defer aof.Close()
 	}
 
-	// --- Replication -----------------------------------------------------
-	// asMaster and replicaOf are independent flags but mutually
-	// exclusive in practice for this project: a server is either a
-	// master accepting replicas, or a replica of some other master, or
-	// neither (standalone). Chained topologies (a replica that's also a
-	// master to further sub-replicas) aren't supported — flagged as a
-	// known scope cut, matching the note in replication/replica.go.
 	if *asMaster && *replicaOf != "" {
+		if aof != nil {
+			_ = aof.Close()
+		}
 		log.Fatalf("main: -master and -replicaof are mutually exclusive")
 	}
 
 	var master *replication.Master
 	if *asMaster {
-		const backlogSize = 1 << 20 // 1MB, matching real Redis's default repl-backlog-size
+		const backlogSize = 1 << 20 // 1MB
 		master = replication.NewMaster(s, backlogSize)
-		log.Printf("main: replication master enabled")
+		log.Printf("main: replication master enabled (id=%s)", master.ReplID())
 	}
 
 	srv := server.New(*addr, s, disp, broker, aof, master, rdbPath)
+	srv.RequirePass = *requirePass
+	srv.ReadOnly = *replicaOf != ""
+
+	if !srv.ReadOnly {
+		sweeper.SetOnExpire(func(key string) {
+			srv.Propagate("DEL", []string{key})
+		})
+	}
+	sweeper.Start()
+	defer sweeper.Stop()
 
 	if *replicaOf != "" {
-		replicaCtx := &command.Context{Store: s, PubSub: broker, Propagate: nil}
+		var replPropagate func(string, []string)
+		if aof != nil {
+			replPropagate = func(name string, args []string) {
+				if err := aof.Append(name, args); err != nil {
+					log.Printf("main: replica AOF append failed: %v", err)
+				}
+			}
+		}
+		replicaCtx := &command.Context{Store: s, PubSub: broker, Propagate: replPropagate}
 		repl, err := replication.NewReplica(*replicaOf, disp, replicaCtx)
 		if err != nil {
 			log.Fatalf("main: setting up replica: %v", err)
+		}
+		if *requirePass != "" {
+			repl.SetAuthPassword(*requirePass)
 		}
 		repl.Start()
 		defer repl.Stop()
@@ -129,27 +138,44 @@ func main() {
 	}
 
 	// --- Run until interrupted -------------------------------------------
+	errCh := make(chan error, 1)
 	go func() {
-		if err := srv.ListenAndServe(); err != nil {
-			log.Fatalf("main: server error: %v", err)
-		}
+		errCh <- srv.ListenAndServe()
 	}()
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	<-sigCh
 
-	log.Println("main: shutting down...")
+	select {
+	case <-sigCh:
+		log.Println("main: shutting down...")
+	case err := <-errCh:
+		if err != nil {
+			log.Printf("main: server error: %v", err)
+		}
+	}
 
-	// Take a final snapshot on graceful shutdown so a restart with
-	// -load-rdb has the freshest possible state, independent of AOF.
+	srv.Shutdown()
+
+	if aof != nil {
+		if err := aof.Close(); err != nil {
+			log.Printf("main: closing AOF: %v", err)
+		}
+	}
+
+	// Take a final snapshot on graceful shutdown, and truncate the AOF so
+	// the next startup does not replay old writes on top of the RDB.
 	if err := persistence.SaveRDB(rdbPath, s); err != nil {
 		log.Printf("main: final RDB save failed: %v", err)
 	} else {
 		log.Printf("main: saved final snapshot to %s", rdbPath)
+		if aof != nil {
+			if err := os.Truncate(aofPath, 0); err != nil {
+				log.Printf("main: truncating AOF after RDB save failed: %v", err)
+			}
+		}
 	}
 
-	srv.Shutdown()
 	log.Println("main: shutdown complete")
 }
 

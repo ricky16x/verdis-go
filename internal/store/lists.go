@@ -223,32 +223,40 @@ func (s *Store) RPop(key string, count int) (vals []string, err error) {
 
 // LLen returns the length of the list at key, or 0 if it doesn't exist.
 func (s *Store) LLen(key string) (int, error) {
-	e, exists := s.Get(key)
-	if !exists {
-		return 0, nil
-	}
-	if e.Type != TypeList {
-		return 0, ErrWrongType
-	}
-	return e.Value.(*list).length, nil
+	var n int
+	err := s.read(key, func(e *Entry) error {
+		if e == nil {
+			return nil
+		}
+		if e.Type != TypeList {
+			return ErrWrongType
+		}
+		n = e.Value.(*list).length
+		return nil
+	})
+	return n, err
 }
 
 // LIndex returns the element at idx (supports negative indices from the
 // tail). ok is false if idx is out of range or the key doesn't exist.
 func (s *Store) LIndex(key string, idx int) (val string, ok bool, err error) {
-	e, exists := s.Get(key)
-	if !exists {
-		return "", false, nil
-	}
-	if e.Type != TypeList {
-		return "", false, ErrWrongType
-	}
-	l := e.Value.(*list)
-	n := l.nodeAt(idx)
-	if n == nil {
-		return "", false, nil
-	}
-	return n.val, true, nil
+	err = s.read(key, func(e *Entry) error {
+		if e == nil {
+			return nil
+		}
+		if e.Type != TypeList {
+			return ErrWrongType
+		}
+		l := e.Value.(*list)
+		n := l.nodeAt(idx)
+		if n == nil {
+			return nil
+		}
+		val = n.val
+		ok = true
+		return nil
+	})
+	return val, ok, err
 }
 
 // LRange returns elements from start to stop inclusive (both support
@@ -256,36 +264,41 @@ func (s *Store) LIndex(key string, idx int) (val string, ok bool, err error) {
 // Redis's forgiving-of-out-of-range-bounds LRANGE behavior rather than
 // erroring.
 func (s *Store) LRange(key string, start, stop int) ([]string, error) {
-	e, exists := s.Get(key)
-	if !exists {
-		return nil, nil
-	}
-	if e.Type != TypeList {
-		return nil, ErrWrongType
-	}
-	l := e.Value.(*list)
+	var out []string
+	err := s.read(key, func(e *Entry) error {
+		if e == nil {
+			return nil
+		}
+		if e.Type != TypeList {
+			return ErrWrongType
+		}
+		l := e.Value.(*list)
 
-	if start < 0 {
-		start = l.length + start
-	}
-	if stop < 0 {
-		stop = l.length + stop
-	}
-	if start < 0 {
-		start = 0
-	}
-	if stop >= l.length {
-		stop = l.length - 1
-	}
-	if start > stop || l.length == 0 {
-		return []string{}, nil
-	}
+		sIdx, eIdx := start, stop
+		if sIdx < 0 {
+			sIdx = l.length + sIdx
+		}
+		if eIdx < 0 {
+			eIdx = l.length + eIdx
+		}
+		if sIdx < 0 {
+			sIdx = 0
+		}
+		if eIdx >= l.length {
+			eIdx = l.length - 1
+		}
+		if sIdx > eIdx || l.length == 0 {
+			out = []string{}
+			return nil
+		}
 
-	out := make([]string, 0, stop-start+1)
-	n := l.nodeAt(start)
-	for i := start; i <= stop && n != nil; i++ {
-		out = append(out, n.val)
-		n = n.next
-	}
-	return out, nil
+		out = make([]string, 0, eIdx-sIdx+1)
+		n := l.nodeAt(sIdx)
+		for i := sIdx; i <= eIdx && n != nil; i++ {
+			out = append(out, n.val)
+			n = n.next
+		}
+		return nil
+	})
+	return out, err
 }

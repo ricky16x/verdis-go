@@ -10,7 +10,6 @@
 package expiry
 
 import (
-	"math/rand"
 	"time"
 
 	"verdis-go/internal/store"
@@ -21,13 +20,13 @@ import (
 type Sweeper struct {
 	store    *store.Store
 	interval time.Duration
+	onExpire func(key string)
 	stopCh   chan struct{}
 	doneCh   chan struct{}
 }
 
-// NewSweeper creates a Sweeper that scans every interval. A sensible
-// default is 100ms — frequent enough that expired keys don't linger
-// long, cheap enough not to matter on CPU.
+// NewSweeper creates a Sweeper that scans every interval. If interval <= 0,
+// active sweeping is disabled (Stop still works cleanly).
 func NewSweeper(s *store.Store, interval time.Duration) *Sweeper {
 	return &Sweeper{
 		store:    s,
@@ -35,6 +34,13 @@ func NewSweeper(s *store.Store, interval time.Duration) *Sweeper {
 		stopCh:   make(chan struct{}),
 		doneCh:   make(chan struct{}),
 	}
+}
+
+// SetOnExpire registers an optional callback invoked (outside store locks)
+// for each key removed by the active sweeper, e.g. to propagate DEL to
+// AOF and replicas.
+func (sw *Sweeper) SetOnExpire(fn func(key string)) {
+	sw.onExpire = fn
 }
 
 // Start runs the sweep loop in a new goroutine. Call Stop to shut it
@@ -45,6 +51,10 @@ func (sw *Sweeper) Start() {
 
 func (sw *Sweeper) loop() {
 	defer close(sw.doneCh)
+	if sw.interval <= 0 {
+		<-sw.stopCh
+		return
+	}
 	ticker := time.NewTicker(sw.interval)
 	defer ticker.Stop()
 
@@ -66,29 +76,21 @@ func (sw *Sweeper) Stop() {
 
 // sweepOnce performs one pass over every shard, deleting any key whose
 // TTL has elapsed.
-//
-// Real Redis doesn't do a full scan every cycle either — it uses a
-// randomized sampling approach (test 20 random keys with a TTL, if more
-// than 25% were expired repeat) to bound the cost on huge keyspaces.
-// This implementation does a full shard scan each tick instead, which is
-// simpler and correct, and is an acceptable tradeoff at the scale a
-// single-instance learning project runs at. Worth naming as a known
-// simplification vs. production Redis's sampling strategy.
 func (sw *Sweeper) sweepOnce() {
+	var expired []string
 	sw.store.ForEachShard(func(data map[string]*store.Entry, now time.Time) {
 		for key, entry := range data {
 			if !entry.ExpiresAt.IsZero() && now.After(entry.ExpiresAt) {
 				delete(data, key)
+				if sw.onExpire != nil {
+					expired = append(expired, key)
+				}
 			}
 		}
 	})
-}
-
-// randomJitter is available for callers who want to stagger sweeper
-// start times across multiple Sweeper instances (not needed for a
-// single-process server, but kept small and here in case replication
-// introduces multiple stores in one process during testing).
-func randomJitter(base time.Duration) time.Duration {
-	jitter := time.Duration(rand.Int63n(int64(base) / 10))
-	return base + jitter
+	if sw.onExpire != nil {
+		for _, key := range expired {
+			sw.onExpire(key)
+		}
+	}
 }
