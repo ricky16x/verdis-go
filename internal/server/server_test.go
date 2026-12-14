@@ -240,3 +240,65 @@ func TestUnsubscribeRepliesAndLeavesSubscriberMode(t *testing.T) {
 		t.Fatalf("resubscribe failed: %+v", rep)
 	}
 }
+
+func dialTest(t *testing.T, srv *Server) (net.Conn, *resp.Reader) {
+	t.Helper()
+	conn, err := net.Dial("tcp", srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	return conn, resp.NewReader(conn)
+}
+
+// Replies are batched for pipelined input, but must never wait for input
+// that hasn't arrived yet.
+func TestReplyNotHeldBackByPartialCommand(t *testing.T) {
+	srv := startTestServer(t, false, false, "")
+	defer srv.Shutdown()
+	conn, r := dialTest(t, srv)
+
+	_, _ = conn.Write([]byte("SET a 1\r\nGET a\r\n*2\r\n$3\r\nGE"))
+	if v, err := r.Read(); err != nil || v.Str != "OK" {
+		t.Fatalf("got %+v, %v", v, err)
+	}
+	if v, err := r.Read(); err != nil || v.Str != "1" {
+		t.Fatalf("got %+v, %v", v, err)
+	}
+	_, _ = conn.Write([]byte("T\r\n$1\r\na\r\n"))
+	if v, err := r.Read(); err != nil || v.Str != "1" {
+		t.Fatalf("got %+v, %v", v, err)
+	}
+	// A protocol error ends the connection, but not before earlier replies.
+	_, _ = conn.Write([]byte("GET a\r\n*1\r\n$x\r\n"))
+	if v, err := r.Read(); err != nil || v.Str != "1" {
+		t.Fatalf("got %+v, %v", v, err)
+	}
+}
+
+// With -aof-fsync always, a write that couldn't be made durable must not be
+// acknowledged, while reads keep working.
+func TestUnsyncableWriteIsNotAcknowledged(t *testing.T) {
+	aof, err := persistence.OpenAOF(t.TempDir()+"/a.aof", persistence.SyncAlways)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := startTestServer(t, false, false, "")
+	defer srv.Shutdown()
+	srv.AOF = aof
+
+	conn, r := dialTest(t, srv)
+	w := resp.NewWriter(conn)
+	if v := sendCmd(t, w, r, "SET", "k", "v"); v.Str != "OK" {
+		t.Fatalf("got %+v", v)
+	}
+	_ = aof.Close() // every append and sync fails from here on
+	if v := sendCmd(t, w, r, "GET", "k"); v.Str != "v" {
+		t.Fatalf("got %+v", v)
+	}
+	_, _ = conn.Write([]byte("SET k lost\r\n"))
+	if v, err := r.Read(); err == nil {
+		t.Fatalf("write acknowledged with %+v", v)
+	}
+}

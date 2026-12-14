@@ -131,6 +131,8 @@ func (a *AOF) Rewrite(s *store.Store, withWriteLock func(fn func())) (err error)
 			_ = replaced.Close()
 		}
 	}()
+	a.syncMu.Lock() // no Commit may be using the old file while it's replaced
+	defer a.syncMu.Unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.lost {
@@ -160,13 +162,18 @@ func (a *AOF) Rewrite(s *store.Store, withWriteLock func(fn func())) (err error)
 	replaced = a.file
 	a.setFile(next, info.Size())
 	a.baseSize = info.Size()
+	a.gap = false
+	if a.syncPolicy == SyncAlways {
+		a.synced = a.appended
+	}
 	return nil
 }
 
 // StartRewriter starts the background goroutine that rewrites the log, either
 // on RequestRewrite or automatically: once it is at least minSize bytes and
 // has grown by growthPercent since the last rewrite. growthPercent <= 0
-// disables automatic rewriting. Close stops it.
+// disables that. A log with a gap from a failed write is always rewritten.
+// Close stops it.
 func (a *AOF) StartRewriter(s *store.Store, withWriteLock func(fn func()), growthPercent int, minSize int64) {
 	a.requests = make(chan struct{}, 1)
 	a.wg.Add(1)
@@ -181,7 +188,7 @@ func (a *AOF) StartRewriter(s *store.Store, withWriteLock func(fn func()), growt
 				return
 			case <-a.requests:
 			case now := <-ticker.C:
-				if growthPercent <= 0 || now.Before(retryAt) || !a.needsRewrite(growthPercent, minSize) {
+				if now.Before(retryAt) || !a.needsRewrite(growthPercent, minSize) {
 					continue
 				}
 			}
@@ -204,6 +211,9 @@ func (a *AOF) needsRewrite(growthPercent int, minSize int64) bool {
 	defer a.mu.Unlock()
 	if a.lost {
 		return true
+	}
+	if growthPercent <= 0 {
+		return false
 	}
 	grown := float64(a.size-a.baseSize) >= float64(a.baseSize)*float64(growthPercent)/100
 	return a.size >= minSize && a.size > a.baseSize && grown

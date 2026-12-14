@@ -19,6 +19,9 @@ func (s *Store) HSet(key string, fields map[string]string) (created int, err err
 			h = cur.Value.(map[string]string)
 		}
 		for f, v := range fields {
+			if cur != nil {
+				cur.copying.beforeField(h, f)
+			}
 			if _, exists := h[f]; !exists {
 				created++
 			}
@@ -62,6 +65,7 @@ func (s *Store) HDel(key string, fields ...string) (removed int, err error) {
 		}
 		h := cur.Value.(map[string]string)
 		for _, f := range fields {
+			cur.copying.beforeField(h, f)
 			if _, ok := h[f]; ok {
 				delete(h, f)
 				removed++

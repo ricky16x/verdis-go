@@ -19,6 +19,9 @@ func (s *Store) SAdd(key string, members ...string) (added int, err error) {
 			set = cur.Value.(map[string]struct{})
 		}
 		for _, m := range members {
+			if cur != nil {
+				cur.copying.beforeMember(set, m)
+			}
 			if _, exists := set[m]; !exists {
 				set[m] = struct{}{}
 				added++
@@ -45,6 +48,7 @@ func (s *Store) SRem(key string, members ...string) (removed int, err error) {
 		}
 		set := cur.Value.(map[string]struct{})
 		for _, m := range members {
+			cur.copying.beforeMember(set, m)
 			if _, ok := set[m]; ok {
 				delete(set, m)
 				removed++

@@ -21,6 +21,7 @@ type client struct {
 	reader        *resp.Reader
 	writer        *resp.Writer
 	writeMu       sync.Mutex
+	uncommitted   bool // the writer holds replies to writes not yet durable; guarded by writeMu
 	server        *Server
 	ctx           *command.Context
 	authenticated bool
@@ -34,11 +35,11 @@ type client struct {
 func newClient(conn net.Conn, s *Server) *client {
 	c := &client{
 		conn:          conn,
-		reader:        resp.NewReader(conn),
-		writer:        resp.NewWriter(conn),
 		server:        s,
 		authenticated: s.RequirePass == "",
 	}
+	c.reader = resp.NewReader(requestReader{c})
+	c.writer = resp.NewWriter(replyWriter{c})
 	c.ctx = &command.Context{
 		Store:     s.Store,
 		PubSub:    s.PubSub,
@@ -47,6 +48,53 @@ func newClient(conn net.Conn, s *Server) *client {
 	return c
 }
 
+// requestReader is what the command parser reads from. It runs only when all
+// received input has been consumed, which makes it the moment to send out the
+// replies buffered so far. Pipelined commands thus share one network write
+// and, with -aof-fsync always, one fsync.
+type requestReader struct{ c *client }
+
+func (r requestReader) Read(p []byte) (int, error) {
+	if err := r.c.flush(); err != nil {
+		return 0, err
+	}
+	return r.c.conn.Read(p)
+}
+
+// replyWriter is what replies are flushed to. It is the only way out for
+// them, so this is where they are held until the writes they acknowledge are
+// durable. If that fails the connection is dropped: the client must not be
+// told that the write succeeded.
+type replyWriter struct{ c *client }
+
+func (w replyWriter) Write(p []byte) (int, error) {
+	if w.c.uncommitted {
+		if err := w.c.server.AOF.Commit(); err != nil {
+			return 0, err
+		}
+		w.c.uncommitted = false
+	}
+	return w.c.conn.Write(p)
+}
+
+func (c *client) flush() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.writer.Flush()
+}
+
+// reply buffers the reply to a dispatched command; see requestReader for when
+// it is sent.
+func (c *client) reply(v resp.Value, isWrite bool) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if isWrite && c.server.AOF != nil {
+		c.uncommitted = true
+	}
+	return c.writer.WriteNoFlush(v)
+}
+
+// write sends v, and any replies buffered before it, immediately.
 func (c *client) write(v resp.Value) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -144,7 +192,7 @@ func (c *client) handle() {
 
 		default:
 			reply := c.server.Disp.Dispatch(c.ctx, argv)
-			if err := c.write(reply); err != nil {
+			if err := c.reply(reply, c.server.Disp.IsWriteCommand(name)); err != nil {
 				log.Printf("server: write error to %s: %v", c.conn.RemoteAddr(), err)
 				return
 			}
@@ -210,6 +258,9 @@ func (c *client) handlePSYNC(argv []string) {
 		return
 	}
 
+	if err := c.flush(); err != nil {
+		return
+	}
 	detach, err := replication.HandleSyncRequest(c.conn, c.server.Master, c.server.Store, c.server.Disp, requestedReplID, requestedOffset)
 	if err != nil {
 		log.Printf("server: sync handshake with %s failed: %v", c.conn.RemoteAddr(), err)
@@ -309,6 +360,7 @@ func (c *client) cleanup() {
 	if c.subscriber != nil {
 		c.server.PubSub.RemoveSubscriber(c.subscriber)
 	}
+	_ = c.flush() // replies to commands that preceded a protocol error
 	c.server.untrackConn(c.conn)
 	_ = c.conn.Close()
 }

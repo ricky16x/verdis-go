@@ -183,6 +183,7 @@ func (s *Store) LPop(key string, count int) (vals []string, err error) {
 		}
 		l := cur.Value.(*list)
 		for i := 0; i < count; i++ {
+			cur.copying.beforePopFront(l)
 			v, ok := l.popFront()
 			if !ok {
 				break
@@ -207,6 +208,7 @@ func (s *Store) RPop(key string, count int) (vals []string, err error) {
 		}
 		l := cur.Value.(*list)
 		for i := 0; i < count; i++ {
+			cur.copying.beforePopBack(l)
 			v, ok := l.popBack()
 			if !ok {
 				break

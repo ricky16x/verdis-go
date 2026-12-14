@@ -3,7 +3,8 @@ package store
 import "time"
 
 // EntrySnapshot is a race-free copy of a single key's value and expiration
-// metadata.
+// metadata. A large collection is delivered as several parts with the same
+// Key, to be appended in order; only the last one carries ExpiresAt.
 type EntrySnapshot struct {
 	Key       string
 	Type      DataType
@@ -16,6 +17,7 @@ type EntrySnapshot struct {
 
 // snapshotBatch is how many values (collection elements count individually)
 // are copied before a shard's lock is released to let clients through.
+// Collections larger than this are copied in parts, see bigCopy.
 const snapshotBatch = 256
 
 // shardSnapshot is a shard's part in a running StreamSnapshot.
@@ -31,12 +33,17 @@ type shardSnapshot struct {
 	active    bool
 	data      map[string]*Entry // the map as of the start; survives a Flush
 	preserved []EntrySnapshot   // copied by writers, not yet emitted
+	big       []*bigCopy        // started by writers, not yet worked through
 }
 
 // preserve must be called before any change to key's entry e.
 func (sh *shard) preserve(key string, e *Entry) {
 	if sh.snap.active && e.epoch != sh.snap.epoch {
-		sh.snap.preserved = append(sh.snap.preserved, copyEntry(key, e))
+		if e.elements() > snapshotBatch {
+			sh.snap.big = append(sh.snap.big, newBigCopy(key, e))
+		} else {
+			sh.snap.preserved = append(sh.snap.preserved, copyEntry(key, e))
+		}
 		e.epoch = sh.snap.epoch
 	}
 }
@@ -74,6 +81,9 @@ func (s *Store) StreamSnapshot(freeze func(fn func()), onStart func(), emit func
 		}
 		// Also on failure: stop writers from preserving entries.
 		sh.mu.Lock()
+		for _, c := range sh.snap.big {
+			c.entry.copying = nil
+		}
 		sh.snap = shardSnapshot{epoch: sh.snap.epoch}
 		sh.mu.Unlock()
 	}
@@ -101,6 +111,14 @@ func (sh *shard) stream(emit func([]EntrySnapshot) error) error {
 	}
 	defer sh.mu.Unlock()
 
+	copyBig := func(c *bigCopy) error {
+		defer func() { c.entry.copying = nil }() // also on failure
+		return sh.copyBig(c, func(part EntrySnapshot) error {
+			batch = append(batch, part)
+			return flush()
+		})
+	}
+
 	// Other goroutines may change the map while flush has the lock released.
 	// That is fine: every access is under the lock, and Go defines ranging
 	// over a map modified along the way. Entries deleted before being reached
@@ -110,15 +128,29 @@ func (sh *shard) stream(emit func([]EntrySnapshot) error) error {
 		if e.epoch == sh.snap.epoch {
 			continue
 		}
-		batch = append(batch, copyEntry(key, e))
 		e.epoch = sh.snap.epoch
+		if e.elements() > snapshotBatch {
+			if err := copyBig(newBigCopy(key, e)); err != nil {
+				return err
+			}
+			continue
+		}
+		batch = append(batch, copyEntry(key, e))
 		if cost += e.elements(); cost >= snapshotBatch {
 			if err := flush(); err != nil {
 				return err
 			}
 		}
 	}
-	// Every entry is captured now, so nothing more can be preserved.
+	// Every entry is of the current epoch now, so nothing is added to big or
+	// preserved from here on.
+	for len(sh.snap.big) > 0 {
+		c := sh.snap.big[0]
+		sh.snap.big = sh.snap.big[1:]
+		if err := copyBig(c); err != nil {
+			return err
+		}
+	}
 	return flush()
 }
 
@@ -158,13 +190,36 @@ func copyEntry(key string, e *Entry) EntrySnapshot {
 	return snap
 }
 
-// Snapshot collects a whole StreamSnapshot in memory. Callers that need it
-// to line up with other state must make sure no writes are running.
+// Snapshot collects a whole StreamSnapshot in memory, one entry per key.
+// Callers that need it to line up with other state must make sure no writes
+// are running.
 func (s *Store) Snapshot() []EntrySnapshot {
-	var out []EntrySnapshot
+	var parts []EntrySnapshot
 	_ = s.StreamSnapshot(func(fn func()) { fn() }, nil, func(batch []EntrySnapshot) error {
-		out = append(out, batch...)
+		parts = append(parts, batch...)
 		return nil
 	})
+	return merge(parts)
+}
+
+// merge joins the parts of collections that were copied piecemeal.
+func merge(parts []EntrySnapshot) []EntrySnapshot {
+	var out []EntrySnapshot
+	index := make(map[string]int, len(parts))
+	for _, part := range parts {
+		i, ok := index[part.Key]
+		if !ok {
+			index[part.Key] = len(out)
+			out = append(out, part)
+			continue
+		}
+		whole := &out[i]
+		whole.ListVal = append(whole.ListVal, part.ListVal...)
+		whole.SetVal = append(whole.SetVal, part.SetVal...)
+		for f, v := range part.HashVal {
+			whole.HashVal[f] = v
+		}
+		whole.ExpiresAt = part.ExpiresAt
+	}
 	return out
 }

@@ -52,7 +52,8 @@ type Entry struct {
 	Value     interface{}
 	ExpiresAt time.Time // zero value means "no expiry"
 
-	epoch uint64 // see shardSnapshot
+	epoch   uint64   // see shardSnapshot
+	copying *bigCopy // non-nil while a snapshot copies this collection in parts
 }
 
 func (e *Entry) hasExpired(now time.Time) bool {

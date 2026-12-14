@@ -42,7 +42,16 @@ type AOF struct {
 	file   *os.File
 	writer *resp.Writer
 	size   int64 // bytes in file
-	lost   bool  // an append failed since the last rewrite, so the log has a gap
+	lost   bool  // an append or sync failed since the last rewrite started
+	gap    bool  // lost data hasn't been restored by a completed rewrite yet
+
+	// Group commit, for SyncAlways. Positions count bytes ever appended, so
+	// unlike size they never go back. syncMu is held while syncing and is
+	// taken before mu.
+	appended int64 // guarded by mu
+	syncMu   sync.Mutex
+	synced   int64 // guarded by syncMu
+	fsync    func(*os.File) error
 
 	syncPolicy SyncPolicy
 	stopCh     chan struct{}
@@ -74,9 +83,10 @@ func (a *AOF) setFile(f *os.File, size int64) {
 type SyncPolicy int
 
 const (
-	// SyncAlways fsyncs after every single write. Strongest durability
-	// (a crash loses nothing), but a disk round-trip on every write
-	// command tanks throughput.
+	// SyncAlways fsyncs before a write is acknowledged (see Commit).
+	// Strongest durability: a crash loses nothing a client was told had
+	// succeeded. Each write waits for the disk, but concurrent writes share
+	// one fsync.
 	SyncAlways SyncPolicy = iota
 	// SyncEverySecond fsyncs on a 1-second background timer. Real
 	// Redis's default — bounds potential data loss to ~1 second of
@@ -103,9 +113,10 @@ func OpenAOF(path string, policy SyncPolicy) (*AOF, error) {
 		path:       path,
 		syncPolicy: policy,
 		stopCh:     make(chan struct{}),
+		fsync:      (*os.File).Sync,
 	}
 	a.setFile(f, info.Size())
-	if policy == SyncEverySecond {
+	if policy != SyncNever {
 		a.wg.Add(1)
 		go a.syncLoop()
 	}
@@ -114,7 +125,8 @@ func OpenAOF(path string, policy SyncPolicy) (*AOF, error) {
 
 // Append logs one write command (already known to have succeeded — the
 // command layer only calls this via Propagate for successful writes) to
-// the AOF, encoded the same way a client would have sent it.
+// the AOF, encoded the same way a client would have sent it. It doesn't wait
+// for the disk; under SyncAlways, call Commit before acknowledging the write.
 func (a *AOF) Append(cmdName string, args []string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -131,12 +143,45 @@ func (a *AOF) Append(cmdName string, args []string) error {
 		// rewrite repairs it from memory.
 		_ = a.file.Truncate(before)
 		a.setFile(a.file, before)
-		a.lost = true
+		a.lost, a.gap = true, true
 		return fmt.Errorf("persistence: appending to AOF: %w", err)
 	}
-	if a.syncPolicy == SyncAlways {
-		return a.file.Sync()
+	a.appended += a.size - before
+	return nil
+}
+
+// Commit blocks until every command appended so far is on disk, if the policy
+// is SyncAlways; otherwise it returns at once. Callers that arrive while an
+// fsync is running wait for it, and then a single further fsync covers all of
+// them. If it fails, the write must not be acknowledged.
+func (a *AOF) Commit() error {
+	if a.syncPolicy != SyncAlways {
+		return nil
 	}
+	a.mu.Lock()
+	target := a.appended
+	a.mu.Unlock()
+
+	a.syncMu.Lock()
+	defer a.syncMu.Unlock()
+	a.mu.Lock()
+	f, upTo, gap := a.file, a.appended, a.gap
+	a.mu.Unlock()
+	if gap {
+		return errors.New("persistence: the AOF is missing writes after an earlier failure")
+	}
+	if a.synced >= target {
+		return nil
+	}
+	if err := a.fsync(f); err != nil {
+		// The kernel may have dropped the data, so a retry that succeeds
+		// proves nothing. Have the log rewritten from memory instead.
+		a.mu.Lock()
+		a.lost, a.gap = true, true
+		a.mu.Unlock()
+		return fmt.Errorf("persistence: syncing AOF: %w", err)
+	}
+	a.synced = upTo
 	return nil
 }
 
@@ -147,6 +192,14 @@ func (a *AOF) syncLoop() {
 	for {
 		select {
 		case <-ticker.C:
+			if a.syncPolicy == SyncAlways {
+				// Writes no client waits for: expirations, or everything
+				// when this is a replica.
+				if err := a.Commit(); err != nil {
+					log.Print(err)
+				}
+				continue
+			}
 			// Sync without the lock, or every write would stall behind the
 			// disk. If a rewrite swaps and closes the file meanwhile, the
 			// error is harmless: the replacement is synced next time.
