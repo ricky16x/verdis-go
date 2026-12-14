@@ -205,3 +205,38 @@ func TestPubSubConcurrentPublishAndDisconnect(t *testing.T) {
 	}
 	_ = subConn.Close()
 }
+
+func TestUnsubscribeRepliesAndLeavesSubscriberMode(t *testing.T) {
+	srv := startTestServer(t, false, false, "")
+	defer srv.Shutdown()
+	conn, err := net.Dial("tcp", srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	w, r := resp.NewWriter(conn), resp.NewReader(conn)
+
+	for _, args := range [][]string{{"UNSUBSCRIBE"}, {"UNSUBSCRIBE", "a"}} {
+		if rep := sendCmd(t, w, r, args...); len(rep.Elems) != 3 || rep.Elems[2].Num != 0 {
+			t.Fatalf("%v without a subscription: got %+v", args, rep)
+		}
+	}
+
+	sendCmd(t, w, r, "SUBSCRIBE", "a", "b")
+	if _, err := r.Read(); err != nil {
+		t.Fatal(err)
+	}
+	if rep := sendCmd(t, w, r, "UNSUBSCRIBE"); rep.Elems[2].Num != 1 {
+		t.Fatalf("got %+v, want 1 remaining", rep)
+	}
+	if rep, err := r.Read(); err != nil || rep.Elems[2].Num != 0 {
+		t.Fatalf("got %+v err=%v, want 0 remaining", rep, err)
+	}
+	if rep := sendCmd(t, w, r, "SET", "k", "v"); rep.Str != "OK" {
+		t.Fatalf("still in subscriber mode: %+v", rep)
+	}
+	if rep := sendCmd(t, w, r, "SUBSCRIBE", "a"); rep.Elems[2].Num != 1 {
+		t.Fatalf("resubscribe failed: %+v", rep)
+	}
+}

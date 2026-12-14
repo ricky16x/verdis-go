@@ -18,7 +18,7 @@ func TestSweeperZeroIntervalAndOnExpire(t *testing.T) {
 	var expired []string
 	s.SetStringWithTTL("gone", "1", time.Now().Add(20*time.Millisecond))
 	sw := NewSweeper(s, 20*time.Millisecond)
-	sw.SetOnExpire(func(key string) {
+	s.SetOnExpire(func(key string) {
 		mu.Lock()
 		expired = append(expired, key)
 		mu.Unlock()

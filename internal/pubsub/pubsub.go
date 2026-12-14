@@ -83,22 +83,17 @@ func (b *Broker) Unsubscribe(sub *Subscriber, channel string) int {
 	return b.countForSubLocked(sub.id)
 }
 
-// UnsubscribeAll removes sub from every channel it's subscribed to and
-// returns the list of channel names it was removed from.
-func (b *Broker) UnsubscribeAll(sub *Subscriber) []string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	var removed []string
+// Channels returns the names of the channels sub is subscribed to.
+func (b *Broker) Channels(sub *Subscriber) []string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	var out []string
 	for channel, subs := range b.channels {
 		if _, ok := subs[sub.id]; ok {
-			delete(subs, sub.id)
-			removed = append(removed, channel)
-			if len(subs) == 0 {
-				delete(b.channels, channel)
-			}
+			out = append(out, channel)
 		}
 	}
-	return removed
+	return out
 }
 
 // RemoveSubscriber unsubscribes sub from all channels and closes its

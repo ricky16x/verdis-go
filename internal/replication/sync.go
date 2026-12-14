@@ -3,6 +3,7 @@ package replication
 import (
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -75,7 +76,9 @@ func performHandshake(reader *resp.Reader, writer *resp.Writer, replID string, l
 			return "", 0, "", fmt.Errorf("parsing FULLRESYNC offset %q: %w", reply.Str, err)
 		}
 
+		reader.SetMaxBulkLen(math.MaxInt)
 		rdbVal, err := reader.Read()
+		reader.SetMaxBulkLen(resp.DefaultMaxBulkLen)
 		if err != nil {
 			return "", 0, "", fmt.Errorf("reading RDB payload: %w", err)
 		}

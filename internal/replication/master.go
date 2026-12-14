@@ -29,10 +29,34 @@ type replicaHandle struct {
 	id        uint64
 	w         io.Writer
 	closer    io.Closer
-	sendCh    chan []byte
-	closeCh   chan struct{}
 	closeOnce sync.Once
 	startOnce sync.Once
+
+	mu      sync.Mutex
+	cond    *sync.Cond // signaled when queue or closed changes
+	queue   [][]byte   // encoded commands waiting to be sent
+	pending int        // bytes queued or being written
+	closed  bool
+}
+
+// maxReplicaPending bounds how much unsent data is held for one replica
+// before it is disconnected. It has to absorb every write made while a full
+// sync snapshot is being transferred, so it is sized in bytes and generous,
+// like Redis's default replica output buffer limit.
+const maxReplicaPending = 256 * 1024 * 1024
+
+// enqueue queues data for sending. It returns false if the replica is closed
+// or too far behind.
+func (h *replicaHandle) enqueue(data []byte) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || h.pending+len(data) > maxReplicaPending {
+		return false
+	}
+	h.queue = append(h.queue, data)
+	h.pending += len(data)
+	h.cond.Signal()
+	return true
 }
 
 func (h *replicaHandle) start() {
@@ -43,7 +67,11 @@ func (h *replicaHandle) start() {
 
 func (h *replicaHandle) close() {
 	h.closeOnce.Do(func() {
-		close(h.closeCh)
+		h.mu.Lock()
+		h.closed = true
+		h.queue = nil
+		h.cond.Broadcast()
+		h.mu.Unlock()
 		if h.closer != nil {
 			_ = h.closer.Close()
 		}
@@ -83,12 +111,11 @@ func (m *Master) attachLocked(w io.Writer, startLoop bool) (*replicaHandle, func
 		closer = c
 	}
 	h := &replicaHandle{
-		id:      id,
-		w:       w,
-		closer:  closer,
-		sendCh:  make(chan []byte, 1024),
-		closeCh: make(chan struct{}),
+		id:     id,
+		w:      w,
+		closer: closer,
 	}
+	h.cond = sync.NewCond(&h.mu)
 	m.replicas[id] = h
 	if startLoop {
 		h.start()
@@ -111,17 +138,29 @@ func (m *Master) AttachReplica(w io.Writer) (detach func()) {
 	return detach
 }
 
-// writeLoop drains sendCh and writes to the underlying connection.
+// writeLoop drains the queue and writes to the underlying connection.
 func (h *replicaHandle) writeLoop() {
 	for {
-		select {
-		case data := <-h.sendCh:
+		h.mu.Lock()
+		for len(h.queue) == 0 && !h.closed {
+			h.cond.Wait()
+		}
+		if h.closed {
+			h.mu.Unlock()
+			return
+		}
+		batch := h.queue
+		h.queue = nil
+		h.mu.Unlock()
+
+		for _, data := range batch {
 			if _, err := h.w.Write(data); err != nil {
 				h.close()
 				return
 			}
-		case <-h.closeCh:
-			return
+			h.mu.Lock()
+			h.pending -= len(data)
+			h.mu.Unlock()
 		}
 	}
 }
@@ -144,10 +183,8 @@ func (m *Master) Propagate(name string, args []string) {
 	m.backlog.Write(encoded)
 
 	for id, h := range m.replicas {
-		select {
-		case h.sendCh <- encoded:
-		default:
-			// Replica's send buffer is full — disconnect it so it will
+		if !h.enqueue(encoded) {
+			// Replica is closed or its send buffer is full — disconnect it so it will
 			// reconnect and resync rather than silently diverging.
 			delete(m.replicas, id)
 			h.close()

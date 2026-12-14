@@ -4,8 +4,8 @@
 //	AOF (Append-Only File): every write command is logged to disk as it
 //	happens, in RESP wire format. On restart, replaying the log from
 //	the top reconstructs the exact state. Strong durability, but the
-//	log grows forever and replay gets slower as it grows (until
-//	compaction/rewrite, not implemented here — see file comment).
+//	log grows with every write, so it is periodically replaced by a
+//	compact equivalent (see rewrite.go).
 //
 //	RDB (point-in-time snapshot): a full dump of the keyspace at some
 //	moment, loaded much faster than an AOF replay since it's just
@@ -20,17 +20,16 @@
 package persistence
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
-	"path/filepath"
 	"sync"
 	"time"
 
 	"verdis-go/internal/command"
 	"verdis-go/internal/resp"
-	"verdis-go/internal/store"
 )
 
 // AOF appends every write command to a log file in RESP format — the
@@ -42,10 +41,31 @@ type AOF struct {
 	path   string
 	file   *os.File
 	writer *resp.Writer
+	size   int64 // bytes in file
+	lost   bool  // an append failed since the last rewrite, so the log has a gap
 
 	syncPolicy SyncPolicy
 	stopCh     chan struct{}
-	doneCh     chan struct{}
+	wg         sync.WaitGroup // background loops
+
+	rewriter // see rewrite.go
+}
+
+// aofFile is the io.Writer behind AOF.writer. It tracks the file's size.
+type aofFile struct{ a *AOF }
+
+func (w aofFile) Write(p []byte) (int, error) {
+	n, err := w.a.file.Write(p)
+	w.a.size += int64(n)
+	return n, err
+}
+
+// setFile makes f, holding size bytes, the live log. Callers must hold a.mu
+// (or own a exclusively).
+func (a *AOF) setFile(f *os.File, size int64) {
+	a.file = f
+	a.size = size
+	a.writer = resp.NewWriter(aofFile{a})
 }
 
 // SyncPolicy controls how aggressively the AOF is flushed to physical
@@ -74,18 +94,20 @@ func OpenAOF(path string, policy SyncPolicy) (*AOF, error) {
 	if err != nil {
 		return nil, fmt.Errorf("persistence: opening AOF file: %w", err)
 	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("persistence: reading AOF size: %w", err)
+	}
 	a := &AOF{
 		path:       path,
-		file:       f,
-		writer:     resp.NewWriter(f),
 		syncPolicy: policy,
 		stopCh:     make(chan struct{}),
-		doneCh:     make(chan struct{}),
 	}
+	a.setFile(f, info.Size())
 	if policy == SyncEverySecond {
+		a.wg.Add(1)
 		go a.syncLoop()
-	} else {
-		close(a.doneCh) // no background loop running, nothing to wait for on Close
 	}
 	return a, nil
 }
@@ -102,7 +124,14 @@ func (a *AOF) Append(cmdName string, args []string) error {
 	for _, arg := range args {
 		elems = append(elems, resp.BulkStringValue(arg))
 	}
+	before := a.size
 	if err := a.writer.Write(resp.ArrayValue(elems)); err != nil {
+		// Typically a full disk. Cut off the partial command so that later
+		// appends still produce a readable log, and note the gap: the next
+		// rewrite repairs it from memory.
+		_ = a.file.Truncate(before)
+		a.setFile(a.file, before)
+		a.lost = true
 		return fmt.Errorf("persistence: appending to AOF: %w", err)
 	}
 	if a.syncPolicy == SyncAlways {
@@ -112,7 +141,7 @@ func (a *AOF) Append(cmdName string, args []string) error {
 }
 
 func (a *AOF) syncLoop() {
-	defer close(a.doneCh)
+	defer a.wg.Done()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -127,49 +156,15 @@ func (a *AOF) syncLoop() {
 	}
 }
 
-// Close stops any background sync loop, fsyncs, and closes the file.
+// Close stops the background loops (waiting for a running rewrite), fsyncs,
+// and closes the file.
 func (a *AOF) Close() error {
-	if a.syncPolicy == SyncEverySecond {
-		close(a.stopCh)
-		<-a.doneCh
-	}
+	close(a.stopCh)
+	a.wg.Wait()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	_ = a.file.Sync()
 	return a.file.Close()
-}
-
-// RewriteFromStore atomically replaces the AOF file with a compacted
-// snapshot of s (used when a replica completes a FULLRESYNC).
-func (a *AOF) RewriteFromStore(s *store.Store) error {
-	dir := filepath.Dir(a.path)
-	tmp, err := os.CreateTemp(dir, filepath.Base(a.path)+".rewrite-*")
-	if err != nil {
-		return fmt.Errorf("persistence: creating AOF rewrite temp file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	_ = tmp.Close()
-
-	if err := SaveRDB(tmpPath, s); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	if err := os.Rename(tmpPath, a.path); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("persistence: replacing AOF: %w", err)
-	}
-	f, err := os.OpenFile(a.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		return fmt.Errorf("persistence: reopening AOF after rewrite: %w", err)
-	}
-	_ = a.file.Close()
-	a.file = f
-	a.writer = resp.NewWriter(f)
-	return nil
 }
 
 // ReplayAOF reads every command logged at path and re-applies it via
@@ -192,12 +187,23 @@ func ReplayAOF(path string, disp *command.Dispatcher, ctx *command.Context) (com
 		return 0, fmt.Errorf("persistence: refusing AOF replay with non-nil Propagate (would corrupt the log)")
 	}
 
+	// Commands must be applied as they originally were, even if TTLs set
+	// earlier in the file have elapsed since.
+	defer ctx.Store.SetPassiveExpiry(ctx.Store.SetPassiveExpiry(true))
+	defer func(prev bool) { ctx.Replaying = prev }(ctx.Replaying)
+	ctx.Replaying = true
+
 	reader := resp.NewReader(f)
 	var validOffset int64
 	for {
 		val, rerr := reader.Read()
 		if rerr == io.EOF {
 			break
+		}
+		if rerr != nil && !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
+			// Corruption in the middle of the log, not a torn tail. Refuse to
+			// start instead of throwing away every command after it.
+			return commandsApplied, fmt.Errorf("persistence: AOF corrupt after offset %d: %w", validOffset, rerr)
 		}
 		if rerr != nil {
 			// A crash mid-write leaves a torn tail at the end of the AOF.
@@ -212,12 +218,12 @@ func ReplayAOF(path string, disp *command.Dispatcher, ctx *command.Context) (com
 		}
 		argv, serr := val.AsStrings()
 		if serr != nil {
-			log.Printf("persistence: truncating malformed AOF tail at offset %d: %v", validOffset, serr)
-			f.Close()
-			if terr := os.Truncate(path, validOffset); terr != nil {
-				return commandsApplied, fmt.Errorf("persistence: truncating malformed AOF at %d: %w", validOffset, terr)
-			}
-			return commandsApplied, nil
+			return commandsApplied, fmt.Errorf("persistence: malformed AOF command at offset %d: %w", validOffset, serr)
+		}
+		if len(argv) == 1 && argv[0] == resetCommand {
+			ctx.Store.Flush()
+			validOffset = reader.BytesRead()
+			continue
 		}
 		reply := disp.Dispatch(ctx, argv)
 		if reply.Type == resp.Error {

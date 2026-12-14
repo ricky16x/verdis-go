@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"time"
 
 	"verdis-go/internal/command"
 	"verdis-go/internal/persistence"
@@ -71,6 +72,12 @@ func (s *Server) ListenAndServe() error {
 	if err != nil {
 		return err
 	}
+	return s.Serve(ln)
+}
+
+// Serve runs the accept loop on an already-bound listener until Shutdown is
+// called. It takes ownership of ln.
+func (s *Server) Serve(ln net.Listener) error {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -89,7 +96,10 @@ func (s *Server) ListenAndServe() error {
 			case <-s.stopCh:
 				return nil
 			default:
+				// Usually transient (e.g. out of file descriptors). Pause so
+				// it doesn't turn into a busy loop.
 				log.Printf("server: accept error: %v", err)
+				time.Sleep(50 * time.Millisecond)
 				continue
 			}
 		}

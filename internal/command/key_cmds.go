@@ -84,7 +84,9 @@ func cmdPExpireAt(ctx *Context, args []string) resp.Value {
 		return resp.ErrorValue("ERR value is not an integer or out of range")
 	}
 	at := time.UnixMilli(ms)
-	if !at.After(time.Now()) {
+	// When replaying a log, a deadline that has passed since must still be
+	// recorded rather than acted on: a later command may extend or remove it.
+	if !at.After(time.Now()) && !ctx.Store.PassiveExpiry() {
 		if ctx.Store.Delete(key) {
 			ctx.setPropagate("DEL", []string{key})
 			return resp.IntegerValue(1)
@@ -110,7 +112,10 @@ func cmdTTL(ctx *Context, args []string) resp.Value {
 	if !hasTTL {
 		return resp.IntegerValue(-1)
 	}
-	secs := int64((ttl + 500*time.Millisecond) / time.Second)
+	secs := int64(ttl / time.Second)
+	if ttl%time.Second >= 500*time.Millisecond {
+		secs++ // round to nearest without overflowing on huge TTLs
+	}
 	if secs < 0 {
 		secs = 0
 	}

@@ -39,6 +39,16 @@ func NewReader(r io.Reader) *Reader {
 	}
 }
 
+// DefaultMaxBulkLen is the bulk string limit a new Reader starts with.
+const DefaultMaxBulkLen = defaultMaxBulkLen
+
+// SetMaxBulkLen changes the largest bulk string Read accepts. A replica
+// raises it while receiving a full-sync snapshot, which is one bulk string
+// holding the master's whole dataset.
+func (r *Reader) SetMaxBulkLen(n int) {
+	r.maxBulkLen = n
+}
+
 // BytesRead returns the exact number of bytes consumed from the stream
 // by completed Read calls.
 func (r *Reader) BytesRead() int64 {
@@ -120,30 +130,17 @@ func (r *Reader) readBulkString(lengthField string) (Value, error) {
 		return Value{}, fmt.Errorf("resp: bulk string length %d exceeds maximum %d", n, r.maxBulkLen)
 	}
 
-	// Read in bounded chunks so a malformed header like "$67108864\r\n"
-	// followed by EOF doesn't allocate 64 MiB upfront.
-	var data []byte
-	if n > 0 {
-		const chunkSize = 64 * 1024
-		initCap := n
-		if initCap > chunkSize {
-			initCap = chunkSize
-		}
-		data = make([]byte, 0, initCap)
-		remaining := n
-		var chunk [chunkSize]byte
-		for remaining > 0 {
-			toRead := remaining
-			if toRead > chunkSize {
-				toRead = chunkSize
-			}
-			nr, err := io.ReadFull(r.br, chunk[:toRead])
-			r.bytesRead += int64(nr)
-			if err != nil {
-				return Value{}, fmt.Errorf("resp: reading bulk string body: %w", err)
-			}
-			data = append(data, chunk[:nr]...)
-			remaining -= nr
+	// Grow the buffer as data actually arrives, so a malformed header like
+	// "$67108864\r\n" followed by EOF doesn't allocate 64 MiB upfront.
+	const chunkSize = 64 * 1024
+	data := make([]byte, 0, min(n, chunkSize))
+	for len(data) < n {
+		have := len(data)
+		data = append(data, make([]byte, min(n-have, max(have, chunkSize)))...)
+		nr, err := io.ReadFull(r.br, data[have:])
+		r.bytesRead += int64(nr)
+		if err != nil {
+			return Value{}, fmt.Errorf("resp: reading bulk string body: %w", err)
 		}
 	}
 

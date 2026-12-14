@@ -5,6 +5,11 @@ import (
 	"time"
 )
 
+// maxStringLen caps the size of a string built up by APPEND. It matches the
+// RESP reader's bulk string limit: anything larger could be stored, but never
+// read back from the AOF/RDB or sent to a replica.
+const maxStringLen = 64 * 1024 * 1024
+
 // GetString returns the string value at key. ok is false if the key
 // doesn't exist/expired, or err is ErrWrongType if key holds a non-string
 // value (e.g. a list created via LPUSH).
@@ -58,6 +63,9 @@ func (s *Store) Append(key, val string) (newLen int, err error) {
 		}
 		if cur.Type != TypeString {
 			return nil, ErrWrongType
+		}
+		if len(cur.Value.(string))+len(val) > maxStringLen {
+			return nil, errStringTooBig
 		}
 		combined := cur.Value.(string) + val
 		newLen = len(combined)

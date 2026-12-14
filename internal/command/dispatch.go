@@ -32,6 +32,11 @@ type Context struct {
 	// (e.g. a plain non-replicated server) is a safe no-op.
 	Propagate func(cmdName string, args []string)
 
+	// Replaying is set when commands come from a log (AOF, RDB or a master's
+	// stream) instead of a client. Surplus arguments are then ignored rather
+	// than rejected, because older versions accepted and logged them.
+	Replaying bool
+
 	propName string
 	propArgs []string
 	hasProp  bool
@@ -58,7 +63,12 @@ type registeredCmd struct {
 	handler Handler
 	isWrite bool // write commands get propagated to replicas
 	minArgs int  // argument count validation (not counting the command name)
+	maxArgs int  // or unlimited
 }
+
+// unlimited marks a command that takes any number of trailing arguments, or
+// (SET) validates them itself.
+const unlimited = -1
 
 // NewDispatcher builds the full command table. This is the single place
 // that lists every command the server supports — handy as a reference
@@ -67,59 +77,59 @@ func NewDispatcher() *Dispatcher {
 	d := &Dispatcher{handlers: make(map[string]registeredCmd)}
 
 	// Connection / misc
-	d.register("PING", cmdPing, false, 0)
-	d.register("ECHO", cmdEcho, false, 1)
+	d.register("PING", cmdPing, false, 0, 1)
+	d.register("ECHO", cmdEcho, false, 1, 1)
 
 	// Key commands
-	d.register("DEL", cmdDel, true, 1)
-	d.register("EXISTS", cmdExists, false, 1)
-	d.register("EXPIRE", cmdExpire, true, 2)
-	d.register("PEXPIREAT", cmdPExpireAt, true, 2)
-	d.register("TTL", cmdTTL, false, 1)
-	d.register("PERSIST", cmdPersist, true, 1)
-	d.register("KEYS", cmdKeys, false, 0)
+	d.register("DEL", cmdDel, true, 1, unlimited)
+	d.register("EXISTS", cmdExists, false, 1, unlimited)
+	d.register("EXPIRE", cmdExpire, true, 2, 2)
+	d.register("PEXPIREAT", cmdPExpireAt, true, 2, 2)
+	d.register("TTL", cmdTTL, false, 1, 1)
+	d.register("PERSIST", cmdPersist, true, 1, 1)
+	d.register("KEYS", cmdKeys, false, 0, 1)
 
 	// String commands
-	d.register("GET", cmdGet, false, 1)
-	d.register("SET", cmdSet, true, 2)
-	d.register("APPEND", cmdAppend, true, 2)
-	d.register("STRLEN", cmdStrLen, false, 1)
-	d.register("INCR", cmdIncr, true, 1)
-	d.register("DECR", cmdDecr, true, 1)
-	d.register("INCRBY", cmdIncrBy, true, 2)
-	d.register("GETSET", cmdGetSet, true, 2)
+	d.register("GET", cmdGet, false, 1, 1)
+	d.register("SET", cmdSet, true, 2, unlimited)
+	d.register("APPEND", cmdAppend, true, 2, 2)
+	d.register("STRLEN", cmdStrLen, false, 1, 1)
+	d.register("INCR", cmdIncr, true, 1, 1)
+	d.register("DECR", cmdDecr, true, 1, 1)
+	d.register("INCRBY", cmdIncrBy, true, 2, 2)
+	d.register("GETSET", cmdGetSet, true, 2, 2)
 
 	// List commands
-	d.register("LPUSH", cmdLPush, true, 2)
-	d.register("RPUSH", cmdRPush, true, 2)
-	d.register("LPOP", cmdLPop, true, 1)
-	d.register("RPOP", cmdRPop, true, 1)
-	d.register("LLEN", cmdLLen, false, 1)
-	d.register("LRANGE", cmdLRange, false, 3)
-	d.register("LINDEX", cmdLIndex, false, 2)
+	d.register("LPUSH", cmdLPush, true, 2, unlimited)
+	d.register("RPUSH", cmdRPush, true, 2, unlimited)
+	d.register("LPOP", cmdLPop, true, 1, 2)
+	d.register("RPOP", cmdRPop, true, 1, 2)
+	d.register("LLEN", cmdLLen, false, 1, 1)
+	d.register("LRANGE", cmdLRange, false, 3, 3)
+	d.register("LINDEX", cmdLIndex, false, 2, 2)
 
 	// Hash commands
-	d.register("HSET", cmdHSet, true, 3)
-	d.register("HGET", cmdHGet, false, 2)
-	d.register("HDEL", cmdHDel, true, 2)
-	d.register("HGETALL", cmdHGetAll, false, 1)
-	d.register("HLEN", cmdHLen, false, 1)
-	d.register("HEXISTS", cmdHExists, false, 2)
-	d.register("HKEYS", cmdHKeys, false, 1)
-	d.register("HVALS", cmdHVals, false, 1)
+	d.register("HSET", cmdHSet, true, 3, unlimited)
+	d.register("HGET", cmdHGet, false, 2, 2)
+	d.register("HDEL", cmdHDel, true, 2, unlimited)
+	d.register("HGETALL", cmdHGetAll, false, 1, 1)
+	d.register("HLEN", cmdHLen, false, 1, 1)
+	d.register("HEXISTS", cmdHExists, false, 2, 2)
+	d.register("HKEYS", cmdHKeys, false, 1, 1)
+	d.register("HVALS", cmdHVals, false, 1, 1)
 
 	// Set commands
-	d.register("SADD", cmdSAdd, true, 2)
-	d.register("SREM", cmdSRem, true, 2)
-	d.register("SISMEMBER", cmdSIsMember, false, 2)
-	d.register("SMEMBERS", cmdSMembers, false, 1)
-	d.register("SCARD", cmdSCard, false, 1)
-	d.register("SINTER", cmdSInter, false, 1)
-	d.register("SUNION", cmdSUnion, false, 1)
-	d.register("SDIFF", cmdSDiff, false, 1)
+	d.register("SADD", cmdSAdd, true, 2, unlimited)
+	d.register("SREM", cmdSRem, true, 2, unlimited)
+	d.register("SISMEMBER", cmdSIsMember, false, 2, 2)
+	d.register("SMEMBERS", cmdSMembers, false, 1, 1)
+	d.register("SCARD", cmdSCard, false, 1, 1)
+	d.register("SINTER", cmdSInter, false, 1, unlimited)
+	d.register("SUNION", cmdSUnion, false, 1, unlimited)
+	d.register("SDIFF", cmdSDiff, false, 1, unlimited)
 
 	// Pub/Sub commands
-	d.register("PUBLISH", cmdPublish, false, 2)
+	d.register("PUBLISH", cmdPublish, false, 2, 2)
 	// SUBSCRIBE/UNSUBSCRIBE are handled specially in the server layer
 	// rather than here, because they change how the connection behaves
 	// for all subsequent reads (switches into subscriber mode) — that's
@@ -128,8 +138,8 @@ func NewDispatcher() *Dispatcher {
 	return d
 }
 
-func (d *Dispatcher) register(name string, h Handler, isWrite bool, minArgs int) {
-	d.handlers[name] = registeredCmd{handler: h, isWrite: isWrite, minArgs: minArgs}
+func (d *Dispatcher) register(name string, h Handler, isWrite bool, minArgs, maxArgs int) {
+	d.handlers[name] = registeredCmd{handler: h, isWrite: isWrite, minArgs: minArgs, maxArgs: maxArgs}
 }
 
 // Dispatch looks up and invokes the handler for a parsed client command.
@@ -145,8 +155,9 @@ func (d *Dispatcher) Dispatch(ctx *Context, argv []string) resp.Value {
 	if !ok {
 		return resp.ErrorValue("ERR unknown command")
 	}
-	if len(args) < cmd.minArgs {
-		return resp.Errorf("ERR wrong number of arguments for '%s' command", name)
+	tooMany := cmd.maxArgs != unlimited && len(args) > cmd.maxArgs && !ctx.Replaying
+	if len(args) < cmd.minArgs || tooMany {
+		return resp.Errorf("ERR wrong number of arguments for '%s' command", strings.ToLower(name))
 	}
 
 	if cmd.isWrite {

@@ -25,7 +25,10 @@ type client struct {
 	ctx           *command.Context
 	authenticated bool
 
-	subscriber *pubsub.Subscriber
+	// subscriber is non-nil only while subscribed to at least one channel;
+	// forwardDone closes once its forwarding goroutine has exited.
+	subscriber  *pubsub.Subscriber
+	forwardDone chan struct{}
 }
 
 func newClient(conn net.Conn, s *Server) *client {
@@ -101,9 +104,13 @@ func (c *client) handle() {
 			case "UNSUBSCRIBE":
 				c.handleUnsubscribe(argv[1:])
 			case "PING":
+				payload := ""
+				if len(argv) > 1 {
+					payload = argv[1]
+				}
 				_ = c.write(resp.ArrayValue([]resp.Value{
 					resp.BulkStringValue("pong"),
-					resp.BulkStringValue(""),
+					resp.BulkStringValue(payload),
 				}))
 			case "QUIT":
 				_ = c.write(resp.SimpleStringValue("OK"))
@@ -118,6 +125,10 @@ func (c *client) handle() {
 		case "QUIT":
 			_ = c.write(resp.SimpleStringValue("OK"))
 			return
+
+		case "BGREWRITEAOF":
+			c.handleRewriteAOF(argv[1:])
+			continue
 
 		case "PSYNC":
 			c.handlePSYNC(argv)
@@ -156,6 +167,22 @@ func (c *client) handleAuth(args []string) {
 		return
 	}
 	_ = c.writeError("WRONGPASS invalid username-password pair or user is disabled.")
+}
+
+func (c *client) handleRewriteAOF(args []string) {
+	if len(args) != 0 {
+		_ = c.writeError("ERR wrong number of arguments for 'bgrewriteaof' command")
+		return
+	}
+	if c.server.AOF == nil {
+		_ = c.writeError("ERR AOF persistence is disabled")
+		return
+	}
+	if err := c.server.AOF.RequestRewrite(); err != nil {
+		_ = c.writeError("ERR " + err.Error())
+		return
+	}
+	_ = c.write(resp.SimpleStringValue("Background append only file rewriting started"))
 }
 
 func (c *client) handlePSYNC(argv []string) {
@@ -207,58 +234,66 @@ func (c *client) handleSubscribe(channels []string) {
 	}
 	if c.subscriber == nil {
 		c.subscriber = c.server.PubSub.NewSubscriber()
-		go c.forwardMessages()
+		c.forwardDone = make(chan struct{})
+		go c.forwardMessages(c.subscriber, c.forwardDone)
 	}
 	for _, ch := range channels {
+		// Hold writeMu so no message on ch can be sent before the
+		// confirmation.
+		c.writeMu.Lock()
 		count := c.server.PubSub.Subscribe(c.subscriber, ch)
 		reply := resp.ArrayValue([]resp.Value{
 			resp.BulkStringValue("subscribe"),
 			resp.BulkStringValue(ch),
 			resp.IntegerValue(int64(count)),
 		})
-		_ = c.write(reply)
+		_ = c.writer.Write(reply)
+		c.writeMu.Unlock()
 	}
 }
 
 func (c *client) handleUnsubscribe(channels []string) {
-	if c.subscriber == nil {
-		return
-	}
 	if len(channels) == 0 {
-		removed := c.server.PubSub.UnsubscribeAll(c.subscriber)
-		if len(removed) == 0 {
-			reply := resp.ArrayValue([]resp.Value{
-				resp.BulkStringValue("unsubscribe"),
-				resp.NullBulk(),
-				resp.IntegerValue(0),
-			})
-			_ = c.write(reply)
+		if c.subscriber != nil {
+			channels = c.server.PubSub.Channels(c.subscriber)
+		}
+		if len(channels) == 0 {
+			c.writeUnsubscribed(resp.NullBulk(), 0)
 			return
 		}
-		for i, ch := range removed {
-			remaining := len(removed) - 1 - i
-			reply := resp.ArrayValue([]resp.Value{
-				resp.BulkStringValue("unsubscribe"),
-				resp.BulkStringValue(ch),
-				resp.IntegerValue(int64(remaining)),
-			})
-			_ = c.write(reply)
-		}
-		return
 	}
 	for _, ch := range channels {
-		count := c.server.PubSub.Unsubscribe(c.subscriber, ch)
-		reply := resp.ArrayValue([]resp.Value{
-			resp.BulkStringValue("unsubscribe"),
-			resp.BulkStringValue(ch),
-			resp.IntegerValue(int64(count)),
-		})
-		_ = c.write(reply)
+		count := 0
+		if c.subscriber != nil {
+			count = c.server.PubSub.Unsubscribe(c.subscriber, ch)
+			if count == 0 {
+				c.endSubscription()
+			}
+		}
+		c.writeUnsubscribed(resp.BulkStringValue(ch), count)
 	}
 }
 
-func (c *client) forwardMessages() {
-	for msg := range c.subscriber.Msgs {
+func (c *client) writeUnsubscribed(channel resp.Value, count int) {
+	_ = c.write(resp.ArrayValue([]resp.Value{
+		resp.BulkStringValue("unsubscribe"),
+		channel,
+		resp.IntegerValue(int64(count)),
+	}))
+}
+
+// endSubscription returns the connection to normal command mode. It waits
+// for already-queued messages to be written, so none of them can land in the
+// middle of later command replies.
+func (c *client) endSubscription() {
+	c.server.PubSub.RemoveSubscriber(c.subscriber)
+	<-c.forwardDone
+	c.subscriber = nil
+}
+
+func (c *client) forwardMessages(sub *pubsub.Subscriber, done chan struct{}) {
+	defer close(done)
+	for msg := range sub.Msgs {
 		reply := resp.ArrayValue([]resp.Value{
 			resp.BulkStringValue("message"),
 			resp.BulkStringValue(msg.Channel),

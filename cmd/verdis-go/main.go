@@ -6,7 +6,9 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -35,6 +37,8 @@ func main() {
 	dataDir := flag.String("data-dir", "./data", "directory for AOF/RDB files")
 	enableAOF := flag.Bool("aof", true, "enable append-only file persistence")
 	aofSyncPolicy := flag.String("aof-fsync", "everysec", "AOF fsync policy: always|everysec|never")
+	aofRewritePct := flag.Int("aof-rewrite-percentage", 100, "rewrite the AOF once it has grown by this percentage since the last rewrite (0 disables)")
+	aofRewriteMin := flag.Int64("aof-rewrite-min-size", 64<<20, "never rewrite the AOF automatically below this many bytes")
 	loadRDBOnStart := flag.Bool("load-rdb", true, "load data/dump.rdb on startup if present")
 	asMaster := flag.Bool("master", false, "accept replica connections on this server")
 	replicaOf := flag.String("replicaof", "", "address of a master to replicate from, e.g. 127.0.0.1:6379 (leave empty to run standalone)")
@@ -42,9 +46,31 @@ func main() {
 	expirySweep := flag.Duration("expiry-sweep", 100*time.Millisecond, "active expiration sweep interval")
 	flag.Parse()
 
+	if *asMaster && *replicaOf != "" {
+		log.Fatalf("main: -master and -replicaof are mutually exclusive")
+	}
+	policy, err := parseSyncPolicy(*aofSyncPolicy)
+	if err != nil {
+		log.Fatalf("main: %v", err)
+	}
+
+	// Bind before touching the data directory. If another instance is already
+	// running, we must fail here rather than load, snapshot over and truncate
+	// the files it is using. Early clients wait in the accept backlog.
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		log.Fatalf("main: %v", err)
+	}
+
 	if err := os.MkdirAll(*dataDir, 0755); err != nil {
 		log.Fatalf("main: creating data dir: %v", err)
 	}
+	dirLock, err := persistence.LockDataDir(*dataDir)
+	if err != nil {
+		log.Fatalf("main: %v", err)
+	}
+	defer dirLock.Close()
+	persistence.RemoveTempFiles(*dataDir)
 	aofPath := filepath.Join(*dataDir, "appendonly.aof")
 	rdbPath := filepath.Join(*dataDir, "dump.rdb")
 
@@ -52,9 +78,6 @@ func main() {
 	s := store.New()
 	disp := command.NewDispatcher()
 	broker := pubsub.NewBroker()
-
-	// --- Active expiration sweeper --------------------------------------
-	sweeper := expiry.NewSweeper(s, *expirySweep)
 
 	// --- Load existing state before accepting any connections -----------
 	bootstrapCtx := &command.Context{Store: s, PubSub: broker, Propagate: nil}
@@ -71,10 +94,6 @@ func main() {
 
 	var aof *persistence.AOF
 	if *enableAOF {
-		policy, err := parseSyncPolicy(*aofSyncPolicy)
-		if err != nil {
-			log.Fatalf("main: %v", err)
-		}
 		n, err := persistence.ReplayAOF(aofPath, disp, bootstrapCtx)
 		if err != nil {
 			log.Fatalf("main: replaying AOF: %v", err)
@@ -87,13 +106,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("main: opening AOF for writing: %v", err)
 		}
-	}
-
-	if *asMaster && *replicaOf != "" {
-		if aof != nil {
-			_ = aof.Close()
-		}
-		log.Fatalf("main: -master and -replicaof are mutually exclusive")
+		aof.StartRewriter(s, disp.WithWriteLock, *aofRewritePct, *aofRewriteMin)
 	}
 
 	var master *replication.Master
@@ -107,13 +120,19 @@ func main() {
 	srv.RequirePass = *requirePass
 	srv.ReadOnly = *replicaOf != ""
 
+	// --- Active expiration sweeper ---------------------------------------
+	// Not run on a replica: only the master decides when a key is gone, and
+	// says so with a DEL. Expired keys are hidden from reads meanwhile.
+	stopBackground := func() {}
 	if !srv.ReadOnly {
-		sweeper.SetOnExpire(func(key string) {
+		s.SetOnExpire(func(key string) {
 			srv.Propagate("DEL", []string{key})
 		})
+		sweeper := expiry.NewSweeper(s, *expirySweep)
+		sweeper.SetGuard(disp.WithWriteLock)
+		sweeper.Start()
+		stopBackground = sweeper.Stop
 	}
-	sweeper.Start()
-	defer sweeper.Stop()
 
 	if *replicaOf != "" {
 		var replPropagate func(string, []string)
@@ -140,14 +159,14 @@ func main() {
 			})
 		}
 		repl.Start()
-		defer repl.Stop()
+		stopBackground = repl.Stop
 		log.Printf("main: replicating from master at %s", *replicaOf)
 	}
 
 	// --- Run until interrupted -------------------------------------------
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- srv.ListenAndServe()
+		errCh <- srv.Serve(ln)
 	}()
 
 	sigCh := make(chan os.Signal, 1)
@@ -162,9 +181,17 @@ func main() {
 		}
 	}
 
+	// Stop everything that writes to the store or AOF before saving.
 	srv.Shutdown()
+	stopBackground()
 
 	if aof != nil {
+		// Make the AOF self-contained first. Otherwise a crash between saving
+		// the RDB and truncating the AOF below would replay the old writes a
+		// second time on top of the new snapshot.
+		if err := aof.RewriteFromStore(s); err != nil {
+			log.Printf("main: compacting AOF failed: %v", err)
+		}
 		if err := aof.Close(); err != nil {
 			log.Printf("main: closing AOF: %v", err)
 		}
@@ -195,6 +222,6 @@ func parseSyncPolicy(s string) (persistence.SyncPolicy, error) {
 	case "never":
 		return persistence.SyncNever, nil
 	default:
-		return 0, os.ErrInvalid
+		return 0, fmt.Errorf("invalid -aof-fsync %q: want always, everysec or never", s)
 	}
 }

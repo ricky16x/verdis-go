@@ -15,6 +15,7 @@ import (
 	"errors"
 	"hash/fnv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -25,6 +26,7 @@ var ErrWrongType = errors.New("WRONGTYPE Operation against a key holding the wro
 var (
 	errNotAnInteger = errors.New("value is not an integer or out of range")
 	errIncrOverflow = errors.New("increment or decrement would overflow")
+	errStringTooBig = errors.New("string exceeds maximum allowed size")
 )
 
 // DataType tags what kind of value an Entry holds, so type-checking
@@ -74,6 +76,34 @@ const numShards = 16
 // shared hashing logic to route keys to the correct shard.
 type Store struct {
 	shards [numShards]*shard
+
+	onExpire      func(key string)
+	passiveExpiry atomic.Bool
+}
+
+// SetOnExpire registers a callback invoked whenever an expired key is
+// physically removed, either by a write that touches it or by the active
+// sweeper. A master uses it to log/replicate an explicit DEL. It runs with
+// the key's shard locked, so it must not call back into the Store. Must be
+// set before the store is used concurrently.
+func (s *Store) SetOnExpire(fn func(key string)) {
+	s.onExpire = fn
+}
+
+// SetPassiveExpiry switches whether writes honor expiration, returning the
+// previous setting. It is enabled while applying an already-ordered command
+// log (AOF/RDB replay, or a master's replication stream). Those commands ran
+// when the key was still alive, so judging expiry by the local clock would
+// change their outcome (e.g. INCR recreating an expired key without its TTL).
+// The log itself carries a DEL for every key that really expired. Reads
+// always hide expired keys regardless of this setting.
+func (s *Store) SetPassiveExpiry(on bool) (prev bool) {
+	return s.passiveExpiry.Swap(on)
+}
+
+// PassiveExpiry reports whether writes currently ignore expiration.
+func (s *Store) PassiveExpiry() bool {
+	return s.passiveExpiry.Load()
 }
 
 // New creates an empty Store with all shards initialized.
@@ -96,7 +126,7 @@ func (s *Store) shardFor(key string) *shard {
 // getLive returns the entry for key if present and not expired. Callers
 // must hold at least a read lock on the returned entry's shard.
 // Lazy (passive) expiration: if the entry has expired, it's treated as
-// absent here, but actual deletion happens in getLiveForWrite or the
+// absent here, but actual deletion happens in getForWrite or the
 // active expiry sweep in internal/expiry — a read-locked lookup can't
 // safely mutate the map.
 func (sh *shard) getLive(key string, now time.Time) (*Entry, bool) {
@@ -105,6 +135,24 @@ func (sh *shard) getLive(key string, now time.Time) (*Entry, bool) {
 		return nil, false
 	}
 	return e, true
+}
+
+// getForWrite returns the entry a write to key should operate on, or nil if
+// there is none. An expired entry is removed (and reported via onExpire)
+// first, unless passive expiry is on. Callers must hold sh's write lock.
+func (s *Store) getForWrite(sh *shard, key string) *Entry {
+	e, ok := sh.data[key]
+	if !ok {
+		return nil
+	}
+	if s.passiveExpiry.Load() || !e.hasExpired(time.Now()) {
+		return e
+	}
+	delete(sh.data, key)
+	if s.onExpire != nil {
+		s.onExpire(key)
+	}
+	return nil
 }
 
 // read runs fn with a shared read lock on key's shard and the live
@@ -145,12 +193,7 @@ func (s *Store) mutate(key string, fn func(cur *Entry) (next *Entry, err error))
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 
-	cur, ok := sh.getLive(key, time.Now())
-	if !ok {
-		cur = nil
-	}
-
-	next, err := fn(cur)
+	next, err := fn(s.getForWrite(sh, key))
 	if err != nil {
 		return err
 	}
@@ -168,11 +211,11 @@ func (s *Store) Delete(key string) bool {
 	sh := s.shardFor(key)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-	_, ok := sh.getLive(key, time.Now())
-	if ok {
-		delete(sh.data, key)
+	if s.getForWrite(sh, key) == nil {
+		return false
 	}
-	return ok
+	delete(sh.data, key)
+	return true
 }
 
 // Exists reports whether key is present and not expired.
@@ -208,14 +251,15 @@ type EntrySnapshot struct {
 
 // Snapshot returns a race-free copy of all live entries across all
 // shards. Each shard is read-locked only long enough to copy its live
-// entries.
+// entries. Under passive expiry, expired keys are included: the command log
+// being applied may still extend them.
 func (s *Store) Snapshot() []EntrySnapshot {
 	now := time.Now()
 	var out []EntrySnapshot
 	for _, sh := range s.shards {
 		sh.mu.RLock()
 		for k, e := range sh.data {
-			if e.hasExpired(now) {
+			if e.hasExpired(now) && !s.PassiveExpiry() {
 				continue
 			}
 			snap := EntrySnapshot{
@@ -293,8 +337,8 @@ func (s *Store) SetTTL(key string, at time.Time) bool {
 	sh := s.shardFor(key)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-	e, ok := sh.getLive(key, time.Now())
-	if !ok {
+	e := s.getForWrite(sh, key)
+	if e == nil {
 		return false
 	}
 	e.ExpiresAt = at
@@ -307,8 +351,8 @@ func (s *Store) Persist(key string) bool {
 	sh := s.shardFor(key)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-	e, ok := sh.getLive(key, time.Now())
-	if !ok || e.ExpiresAt.IsZero() {
+	e := s.getForWrite(sh, key)
+	if e == nil || e.ExpiresAt.IsZero() {
 		return false
 	}
 	e.ExpiresAt = time.Time{}
@@ -332,15 +376,28 @@ func (s *Store) TTL(key string) (ttl time.Duration, hasTTL bool, exists bool) {
 	return time.Until(e.ExpiresAt), true, true
 }
 
-// ForEachShard exposes shard iteration for the active expiry sweeper
-// (internal/expiry), which needs to periodically scan for expired keys
-// rather than waiting for a lazy lookup to find them. Each shard is
-// locked exclusively for the duration of fn.
-func (s *Store) ForEachShard(fn func(data map[string]*Entry, now time.Time)) {
+// ExpiredKeys returns the keys whose TTL has elapsed but which are still in
+// memory. Used by the active expiry sweeper (internal/expiry).
+func (s *Store) ExpiredKeys() []string {
 	now := time.Now()
+	var out []string
 	for _, sh := range s.shards {
-		sh.mu.Lock()
-		fn(sh.data, now)
-		sh.mu.Unlock()
+		sh.mu.RLock()
+		for k, e := range sh.data {
+			if e.hasExpired(now) {
+				out = append(out, k)
+			}
+		}
+		sh.mu.RUnlock()
 	}
+	return out
+}
+
+// RemoveIfExpired deletes key if its TTL has elapsed. The check is redone
+// under the write lock, so a key rewritten since ExpiredKeys is left alone.
+func (s *Store) RemoveIfExpired(key string) {
+	sh := s.shardFor(key)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	s.getForWrite(sh, key)
 }

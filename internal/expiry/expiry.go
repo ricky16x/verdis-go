@@ -20,7 +20,7 @@ import (
 type Sweeper struct {
 	store    *store.Store
 	interval time.Duration
-	onExpire func(key string)
+	guard    func(fn func())
 	stopCh   chan struct{}
 	doneCh   chan struct{}
 }
@@ -36,11 +36,11 @@ func NewSweeper(s *store.Store, interval time.Duration) *Sweeper {
 	}
 }
 
-// SetOnExpire registers an optional callback invoked (outside store locks)
-// for each key removed by the active sweeper, e.g. to propagate DEL to
-// AOF and replicas.
-func (sw *Sweeper) SetOnExpire(fn func(key string)) {
-	sw.onExpire = fn
+// SetGuard makes removals run inside guard. A master passes the
+// dispatcher's write lock, so that removing a key and propagating its DEL
+// can't interleave with a client write to that same key.
+func (sw *Sweeper) SetGuard(guard func(fn func())) {
+	sw.guard = guard
 }
 
 // Start runs the sweep loop in a new goroutine. Call Stop to shut it
@@ -74,23 +74,21 @@ func (sw *Sweeper) Stop() {
 	<-sw.doneCh
 }
 
-// sweepOnce performs one pass over every shard, deleting any key whose
-// TTL has elapsed.
+// sweepOnce deletes every key whose TTL has elapsed. The scan only takes
+// read locks; the guard is held just for the removals.
 func (sw *Sweeper) sweepOnce() {
-	var expired []string
-	sw.store.ForEachShard(func(data map[string]*store.Entry, now time.Time) {
-		for key, entry := range data {
-			if !entry.ExpiresAt.IsZero() && now.After(entry.ExpiresAt) {
-				delete(data, key)
-				if sw.onExpire != nil {
-					expired = append(expired, key)
-				}
-			}
-		}
-	})
-	if sw.onExpire != nil {
+	expired := sw.store.ExpiredKeys()
+	if len(expired) == 0 {
+		return
+	}
+	remove := func() {
 		for _, key := range expired {
-			sw.onExpire(key)
+			sw.store.RemoveIfExpired(key)
 		}
+	}
+	if sw.guard != nil {
+		sw.guard(remove)
+	} else {
+		remove()
 	}
 }

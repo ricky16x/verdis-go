@@ -11,7 +11,7 @@ zero external dependencies.
 - **Data types**: strings, lists, hashes, sets — 25+ commands
 - **TTL expiration**: both lazy (on-read) and active (background sweep)
 - **Pub/Sub**: multi-channel SUBSCRIBE/PUBLISH with non-blocking delivery
-- **Persistence**: AOF (append-only command log, configurable fsync policy) + RDB (point-in-time snapshots), with startup replay
+- **Persistence**: AOF (append-only command log, configurable fsync policy, background compaction via `BGREWRITEAOF` or automatically) + RDB (point-in-time snapshots), with startup replay
 - **Replication**: master-replica with full sync and partial resync via a replication backlog, verified under live crash/recovery testing
 - **Concurrency**: goroutine-per-client model with 16-way sharded, fine-grained locking — no global mutex
 
@@ -43,13 +43,16 @@ Connect with `redis-cli` or `nc localhost 6379`.
 
 | Flag | Default | Description |
 |---|---|---|
-| `-addr` | `:6379` | TCP listen address |
-| `-data-dir` | `./data` | AOF/RDB storage directory |
+| `-addr` | `127.0.0.1:6379` | TCP listen address |
+| `-data-dir` | `./data` | AOF/RDB storage directory (locked: one running server per directory) |
 | `-aof` | `true` | enable AOF persistence |
 | `-aof-fsync` | `everysec` | `always` \| `everysec` \| `never` |
+| `-aof-rewrite-percentage` | `100` | compact the AOF once it has grown this much since the last rewrite (`0` disables) |
+| `-aof-rewrite-min-size` | `67108864` | smallest AOF size, in bytes, that is compacted automatically |
 | `-load-rdb` | `true` | load snapshot on startup |
 | `-master` | `false` | accept replica connections |
 | `-replicaof` | *(empty)* | address of a master to replicate from |
+| `-requirepass` | *(empty)* | password clients must send via `AUTH`; a replica also uses it to log in to its master |
 | `-expiry-sweep` | `100ms` | active expiration sweep interval |
 
 ### Replication example
@@ -64,39 +67,42 @@ go run ./cmd/verdis-go -addr :6380 -replicaof 127.0.0.1:6379 -data-dir ./data-re
 
 ## Benchmarks
 
-Measured with `redis-benchmark`, 50 concurrent clients unless noted. All
-numbers reproducible on this machine; your results will vary by hardware.
+Measured with `redis-benchmark`, 50 concurrent clients and AOF off unless
+noted; medians of 3 runs on an AMD Ryzen 5 5600H (Go 1.27, Linux, client and
+server on the same machine). Your results will vary by hardware, and a laptop
+on battery or in a power-saving mode will score far lower.
 
 | Workload | Throughput | p50 | p99 |
 |---|---|---|---|
-| SET (3B payload) | 77.2K req/s | 0.32ms | 0.56ms |
-| GET (3B payload) | 79.1K req/s | 0.31ms | 0.54ms |
-| SET, 200 clients | 62.9K req/s | 1.58ms | 2.75ms |
-| SET, 500 clients | 60.4K req/s | 4.19ms | 5.99ms |
-| GET, 500 clients | 71.5K req/s | 3.45ms | 5.27ms |
-| SET, pipelined (16 deep) | 108.7K req/s | — | — |
-| LPUSH / LPOP / HSET / SADD / INCR | ~63-65K req/s | ~0.4ms | ~0.7-0.9ms |
+| SET (3B payload) | 80.5K req/s | 0.31ms | 0.47ms |
+| GET (3B payload) | 81.7K req/s | 0.30ms | 0.48ms |
+| SET, 200 clients | 76.9K req/s | 1.28ms | 1.98ms |
+| SET, 500 clients | 76.7K req/s | 3.24ms | 5.20ms |
+| GET, 500 clients | 75.5K req/s | 3.28ms | 5.38ms |
+| SET, pipelined (16 deep) | 541K req/s | 0.74ms | 1.58ms |
+| LPUSH / LPOP / HSET / SADD / INCR | 76-80K req/s | ~0.3ms | ~0.5ms |
+| SET (10KB payload) | 61.1K req/s | 0.42ms | 0.66ms |
+| GET (10KB payload) | 82.1K req/s | 0.31ms | 0.47ms |
 
-**Persistence overhead**: AOF (`everysec` fsync) costs ~14% throughput
-versus no persistence (77.2K → 66.2K req/s SET) — the tradeoff for
-crash-durable writes without fsyncing on every command.
+**Persistence overhead**: AOF (`everysec` fsync) costs ~7% throughput
+versus no persistence (80.5K → 74.9K req/s SET, median of 2 runs) — the
+tradeoff for crash-durable writes without fsyncing on every command.
 
-**Payload size scaling**: write throughput scales inversely with payload
-size (77K req/s at 3B → 22K req/s at 10KB) since each SET copies the
-value under a write lock. Read throughput stays comparatively flat (79K
-→ 66K req/s over the same range) since GETs don't allocate.
+**AOF compaction**: 2M pipelined SETs (100B) over 200K keys leave a 274MB log
+without compaction. With it, the log was repeatedly cut from ~80MB to ~35MB at
+about the same throughput (136K vs 131K req/s) and p99 (3.3ms vs 3.4ms).
+
+**Payload size scaling**: going from 3B to 10KB costs SET about a quarter of
+its throughput (80.5K → 61.1K req/s), while GET is unaffected.
 
 ## Known limitations
 
 Documented honestly rather than hidden:
 
-- `KEYS` ignores its glob pattern argument and returns all keys
-- `SET` supports only `EX` and `KEEPTTL` options (not `NX`/`XX`/`PX`/`GET`)
-- No AOF compaction/rewrite — the log grows unbounded
-- Replica doesn't persist its replication offset across process restarts, so every reconnect currently triggers a full resync rather than a partial one (the backlog-based partial resync protocol is implemented and functional, just not exercised by a restarting replica)
+- `SET` supports only `EX`, `PXAT` and `KEEPTTL` options (not `NX`/`XX`/`PX`/`GET`)
+- Replica doesn't persist its replication offset across process restarts, so a restarted replica always does a full resync (one that only lost its connection resumes with a partial resync)
 - No `REPLCONF ACK` — no live replica lag visibility
-- No automated test suite yet
-- At large payloads (~10KB), a small fraction of SET requests show elevated tail latency (up to ~115ms at p99.9+), likely GC- or lock-contention-related — not yet profiled
+- Starting an AOF compaction or a replica full sync briefly pauses writes while the dataset is copied in memory; the pause grows with the number of keys (slowest request 162ms vs 77ms without compaction, at 200K keys)
 
 ## License
 

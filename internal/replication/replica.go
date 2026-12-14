@@ -32,6 +32,9 @@ type Replica struct {
 // NewReplica creates a Replica that will connect to masterAddr and apply
 // incoming commands via disp/ctx.
 func NewReplica(masterAddr string, disp *command.Dispatcher, ctx *command.Context) (*Replica, error) {
+	// The master decides when keys expire and sends a DEL; see SetPassiveExpiry.
+	ctx.Store.SetPassiveExpiry(true)
+	ctx.Replaying = true
 	stopCtx, stopCancel := context.WithCancel(context.Background())
 	return &Replica{
 		masterAddr:   masterAddr,
@@ -141,6 +144,10 @@ func (r *Replica) connectAndSync() (synced bool, err error) {
 	}
 	if rdbPath != "" {
 		defer os.Remove(rdbPath)
+		// Until the snapshot is fully loaded the old position is meaningless;
+		// keeping it would let a failed load "resume" on a partial dataset.
+		r.masterReplID = "?"
+		r.lastOffset = -1
 		r.ctx.Store.Flush()
 		loadCtx := &command.Context{Store: r.ctx.Store, PubSub: r.ctx.PubSub, Propagate: nil}
 		n, err := persistence.LoadRDB(rdbPath, r.disp, loadCtx)

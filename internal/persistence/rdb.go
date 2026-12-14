@@ -5,7 +5,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"time"
 
 	"verdis-go/internal/command"
 	"verdis-go/internal/resp"
@@ -21,6 +20,26 @@ func SaveRDB(path string, s *store.Store) error {
 // SaveSnapshotRDB writes a pre-captured Snapshot to path atomically via
 // a unique temp file + rename.
 func SaveSnapshotRDB(path string, entries []store.EntrySnapshot) error {
+	return saveSnapshot(path, entries, false)
+}
+
+// maxArgsPerCommand splits large collections over several commands, keeping
+// each one well below the RESP reader's array length limit. Even, so hash
+// field/value pairs stay together.
+const maxArgsPerCommand = 1024
+
+func writeCollection(w *resp.Writer, name, key string, items []string) error {
+	for len(items) > 0 {
+		n := min(len(items), maxArgsPerCommand)
+		if err := writeCommand(w, name, append([]string{key}, items[:n]...)...); err != nil {
+			return err
+		}
+		items = items[n:]
+	}
+	return nil
+}
+
+func saveSnapshot(path string, entries []store.EntrySnapshot, withReset bool) error {
 	dir := filepath.Dir(path)
 	base := filepath.Base(path)
 	f, err := os.CreateTemp(dir, base+".tmp-*")
@@ -30,34 +49,31 @@ func SaveSnapshotRDB(path string, entries []store.EntrySnapshot) error {
 	tmpPath := f.Name()
 
 	w := resp.NewWriter(f)
-	now := time.Now()
-
-	for _, snap := range entries {
-		if !snap.ExpiresAt.IsZero() && !snap.ExpiresAt.After(now) {
-			continue
+	if withReset {
+		if err := writeCommand(w, resetCommand); err != nil {
+			f.Close()
+			os.Remove(tmpPath)
+			return fmt.Errorf("persistence: writing reset marker: %w", err)
 		}
+	}
 
+	// Keys that expired since the snapshot was captured are still written:
+	// a later command in the AOF/replication stream may have extended them.
+	for _, snap := range entries {
 		var writeErr error
 		switch snap.Type {
 		case store.TypeString:
 			writeErr = writeCommand(w, "SET", snap.Key, snap.StrVal)
 		case store.TypeList:
-			if len(snap.ListVal) > 0 {
-				writeErr = writeCommand(w, "RPUSH", append([]string{snap.Key}, snap.ListVal...)...)
-			}
+			writeErr = writeCollection(w, "RPUSH", snap.Key, snap.ListVal)
 		case store.TypeHash:
-			if len(snap.HashVal) > 0 {
-				args := make([]string, 0, 1+len(snap.HashVal)*2)
-				args = append(args, snap.Key)
-				for fk, fv := range snap.HashVal {
-					args = append(args, fk, fv)
-				}
-				writeErr = writeCommand(w, "HSET", args...)
+			pairs := make([]string, 0, len(snap.HashVal)*2)
+			for fk, fv := range snap.HashVal {
+				pairs = append(pairs, fk, fv)
 			}
+			writeErr = writeCollection(w, "HSET", snap.Key, pairs)
 		case store.TypeSet:
-			if len(snap.SetVal) > 0 {
-				writeErr = writeCommand(w, "SADD", append([]string{snap.Key}, snap.SetVal...)...)
-			}
+			writeErr = writeCollection(w, "SADD", snap.Key, snap.SetVal)
 		}
 		if writeErr != nil {
 			f.Close()
@@ -94,6 +110,7 @@ func SaveSnapshotRDB(path string, entries []store.EntrySnapshot) error {
 		os.Remove(tmpPath)
 		return fmt.Errorf("persistence: finalizing RDB (rename): %w", err)
 	}
+	syncDir(dir)
 	return nil
 }
 
@@ -113,6 +130,12 @@ func LoadRDB(path string, disp *command.Dispatcher, ctx *command.Context) (comma
 	if ctx.Propagate != nil {
 		return 0, fmt.Errorf("persistence: refusing RDB load with non-nil Propagate (would corrupt AOF/replication stream)")
 	}
+
+	// Commands must be applied as they originally were, even if TTLs set
+	// earlier in the file have elapsed since.
+	defer ctx.Store.SetPassiveExpiry(ctx.Store.SetPassiveExpiry(true))
+	defer func(prev bool) { ctx.Replaying = prev }(ctx.Replaying)
+	ctx.Replaying = true
 
 	reader := resp.NewReader(f)
 	for {
