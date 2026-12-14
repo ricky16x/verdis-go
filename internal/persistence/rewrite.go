@@ -44,8 +44,8 @@ func (a *AOF) RewriteFromStore(s *store.Store) error {
 // Rewrite atomically replaces the AOF with the shortest log that rebuilds
 // the same data: a snapshot of s, followed by the commands logged since that
 // snapshot was taken. Clients keep being served meanwhile. withWriteLock must
-// run its argument while no write command is executing; it is only held while
-// the snapshot is copied in memory, not for any disk I/O.
+// run its argument while no write command is executing; it is only held for
+// an instant, to fix the point in time the snapshot represents.
 //
 // The current log stays complete and in use until the final rename, so a
 // crash or error at any point loses nothing.
@@ -53,17 +53,15 @@ func (a *AOF) Rewrite(s *store.Store, withWriteLock func(fn func())) (err error)
 	a.rewriteMu.Lock()
 	defer a.rewriteMu.Unlock()
 
-	var entries []store.EntrySnapshot
 	var copied int64 // how far into the old log the new one is up to date
 	var hadGap bool
-	withWriteLock(func() {
-		entries = s.Snapshot()
+	markStart := func() {
 		a.mu.Lock()
+		defer a.mu.Unlock()
 		copied = a.size
 		hadGap = a.lost
 		a.lost = false // everything up to now is in the snapshot
-		a.mu.Unlock()
-	})
+	}
 	defer func() {
 		if err != nil && hadGap {
 			a.mu.Lock()
@@ -83,7 +81,9 @@ func (a *AOF) Rewrite(s *store.Store, withWriteLock func(fn func())) (err error)
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	if err := saveSnapshot(tmpPath, entries, true); err != nil {
+	if err := saveSnapshot(tmpPath, true, func(emit func([]store.EntrySnapshot) error) error {
+		return s.StreamSnapshot(withWriteLock, markStart, emit)
+	}); err != nil {
 		return err
 	}
 
@@ -109,7 +109,7 @@ func (a *AOF) Rewrite(s *store.Store, withWriteLock func(fn func())) (err error)
 			return fmt.Errorf("persistence: copying recent commands to rewritten AOF: %w", err)
 		}
 		copied = end
-		return next.Sync()
+		return nil
 	}
 	for i := 0; i < 3; i++ {
 		a.mu.Lock()
@@ -118,8 +118,19 @@ func (a *AOF) Rewrite(s *store.Store, withWriteLock func(fn func())) (err error)
 		if err := copyUpTo(end); err != nil {
 			return err
 		}
+		if err := next.Sync(); err != nil {
+			return fmt.Errorf("persistence: syncing rewritten AOF: %w", err)
+		}
 	}
 
+	// Runs after the unlock below, as it can be slow.
+	var replaced *os.File
+	defer func() {
+		if replaced != nil {
+			syncDir(filepath.Dir(a.path))
+			_ = replaced.Close()
+		}
+	}()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.lost {
@@ -128,6 +139,14 @@ func (a *AOF) Rewrite(s *store.Store, withWriteLock func(fn func())) (err error)
 	if err := copyUpTo(a.size); err != nil {
 		return err
 	}
+	// The last few commands are no less durable than any other recent write:
+	// the sync loop gets to them within a second. Only SyncAlways promises
+	// more, and it is slow anyway.
+	if a.syncPolicy == SyncAlways {
+		if err := next.Sync(); err != nil {
+			return fmt.Errorf("persistence: syncing rewritten AOF: %w", err)
+		}
+	}
 	info, err := next.Stat()
 	if err != nil {
 		return fmt.Errorf("persistence: reading rewritten AOF size: %w", err)
@@ -135,8 +154,10 @@ func (a *AOF) Rewrite(s *store.Store, withWriteLock func(fn func())) (err error)
 	if err := os.Rename(tmpPath, a.path); err != nil {
 		return fmt.Errorf("persistence: replacing AOF: %w", err)
 	}
-	syncDir(filepath.Dir(a.path))
-	_ = a.file.Close()
+	if a.syncPolicy == SyncAlways {
+		syncDir(filepath.Dir(a.path)) // before acknowledging anything in next
+	}
+	replaced = a.file
 	a.setFile(next, info.Size())
 	a.baseSize = info.Size()
 	return nil

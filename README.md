@@ -74,26 +74,33 @@ on battery or in a power-saving mode will score far lower.
 
 | Workload | Throughput | p50 | p99 |
 |---|---|---|---|
-| SET (3B payload) | 80.5K req/s | 0.31ms | 0.47ms |
-| GET (3B payload) | 81.7K req/s | 0.30ms | 0.48ms |
-| SET, 200 clients | 76.9K req/s | 1.28ms | 1.98ms |
-| SET, 500 clients | 76.7K req/s | 3.24ms | 5.20ms |
-| GET, 500 clients | 75.5K req/s | 3.28ms | 5.38ms |
-| SET, pipelined (16 deep) | 541K req/s | 0.74ms | 1.58ms |
-| LPUSH / LPOP / HSET / SADD / INCR | 76-80K req/s | ~0.3ms | ~0.5ms |
-| SET (10KB payload) | 61.1K req/s | 0.42ms | 0.66ms |
-| GET (10KB payload) | 82.1K req/s | 0.31ms | 0.47ms |
+| SET (3B payload) | 79.4K req/s | 0.30ms | 0.50ms |
+| GET (3B payload) | 81.2K req/s | 0.30ms | 0.48ms |
+| SET, 200 clients | 74.6K req/s | 1.34ms | 2.11ms |
+| SET, 500 clients | 71.7K req/s | 3.46ms | 5.49ms |
+| GET, 500 clients | 72.3K req/s | 3.41ms | 5.43ms |
+| SET, pipelined (16 deep) | 514K req/s | 0.75ms | 1.63ms |
+| LPUSH / LPOP / HSET / SADD / INCR | 79-82K req/s | ~0.3ms | ~0.5ms |
+| SET (10KB payload) | 61.4K req/s | 0.42ms | 0.66ms |
+| GET (10KB payload) | 80.8K req/s | 0.30ms | 0.48ms |
+| SET, AOF `everysec` | 77.2K req/s | 0.32ms | 0.54ms |
+| SET, AOF `never` | 77.6K req/s | 0.32ms | 0.53ms |
+| SET, AOF `always` | 242 req/s | 207ms | 234ms |
+| SET, one replica attached (same machine) | 65.4K req/s | 0.40ms | 0.74ms |
 
-**Persistence overhead**: AOF (`everysec` fsync) costs ~7% throughput
-versus no persistence (80.5K → 74.9K req/s SET, median of 2 runs) — the
-tradeoff for crash-durable writes without fsyncing on every command.
+(The `never`, `always` and replica rows are medians of 2 runs.)
+
+**Persistence overhead**: the default `everysec` costs about 3% of SET
+throughput. `always` waits for the disk on every single write, one at a time,
+so it is limited by the drive's fsync latency (~4ms here).
 
 **AOF compaction**: 2M pipelined SETs (100B) over 200K keys leave a 274MB log
-without compaction. With it, the log was repeatedly cut from ~80MB to ~35MB at
-about the same throughput (136K vs 131K req/s) and p99 (3.3ms vs 3.4ms).
+without compaction; with it, the log was repeatedly cut from ~80MB to ~35MB.
+Snapshots are copied in small batches while clients keep writing: with 1M
+keys, the slowest SET during a compaction took 5-10ms, versus about 6ms without.
 
 **Payload size scaling**: going from 3B to 10KB costs SET about a quarter of
-its throughput (80.5K → 61.1K req/s), while GET is unaffected.
+its throughput (79.4K → 61.4K req/s), while GET is unaffected.
 
 ## Known limitations
 
@@ -102,7 +109,8 @@ Documented honestly rather than hidden:
 - `SET` supports only `EX`, `PXAT` and `KEEPTTL` options (not `NX`/`XX`/`PX`/`GET`)
 - Replica doesn't persist its replication offset across process restarts, so a restarted replica always does a full resync (one that only lost its connection resumes with a partial resync)
 - No `REPLCONF ACK` — no live replica lag visibility
-- Starting an AOF compaction or a replica full sync briefly pauses writes while the dataset is copied in memory; the pause grows with the number of keys (slowest request 162ms vs 77ms without compaction, at 200K keys)
+- A single key is copied in one go during AOF compaction or a replica full sync, so one collection with millions of elements can still briefly hold up writes
+- `-aof-fsync always` syncs each write separately instead of grouping concurrent ones, which makes it very slow
 
 ## License
 

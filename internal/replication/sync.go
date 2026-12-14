@@ -133,55 +133,70 @@ func HandleSyncRequest(conn io.Writer, m *Master, s *store.Store, disp *command.
 		}
 	}
 
-	// Full resync: capture snapshot + backlog offset + attach replica
-	// atomically with respect to command writes so no writes are lost or
-	// double-applied.
-	var snapshot []store.EntrySnapshot
+	// Full resync: the snapshot, the backlog offset and attaching the replica
+	// must all refer to the same instant, so no writes are lost or applied
+	// twice. Later writes queue up for the replica until h.start().
 	var currentOffset int64
 	var h *replicaHandle
-
-	capture := func() {
-		snapshot = s.Snapshot()
+	onStart := func() {
 		m.mu.Lock()
+		defer m.mu.Unlock()
 		currentOffset = m.backlog.CurrentOffset()
 		h, detach = m.attachLocked(conn, false)
-		m.mu.Unlock()
 	}
+	freeze := func(fn func()) { fn() }
 	if disp != nil {
-		disp.WithWriteLock(capture)
-	} else {
-		capture()
+		freeze = disp.WithWriteLock
 	}
 
 	tmpFile, err := os.CreateTemp("", "verdis-sync-*.rdb")
 	if err != nil {
-		detach()
 		return nil, fmt.Errorf("creating temp file for full resync: %w", err)
 	}
 	tmpPath := tmpFile.Name()
 	tmpFile.Close()
 	defer os.Remove(tmpPath)
 
-	if err := persistence.SaveSnapshotRDB(tmpPath, snapshot); err != nil {
-		detach()
+	if err := persistence.SaveRDBAt(tmpPath, s, freeze, onStart); err != nil {
+		if detach != nil {
+			detach()
+		}
 		return nil, fmt.Errorf("saving snapshot for full resync: %w", err)
 	}
 
-	rdbBytes, err := os.ReadFile(tmpPath)
-	if err != nil {
+	if err := sendSnapshot(conn, w, tmpPath, fmt.Sprintf("FULLRESYNC %s %d", m.replID, currentOffset)); err != nil {
 		detach()
-		return nil, fmt.Errorf("reading snapshot for full resync: %w", err)
-	}
-
-	if err := w.WriteSimpleString(fmt.Sprintf("FULLRESYNC %s %d", m.replID, currentOffset)); err != nil {
-		detach()
-		return nil, fmt.Errorf("writing FULLRESYNC reply: %w", err)
-	}
-	if err := w.WriteBulkString(string(rdbBytes)); err != nil {
-		detach()
-		return nil, fmt.Errorf("writing RDB payload: %w", err)
+		return nil, err
 	}
 
 	h.start()
 	return detach, nil
+}
+
+// sendSnapshot writes the sync reply followed by the file at path as one bulk
+// string, streaming it so the dataset isn't held in memory a second time.
+func sendSnapshot(conn io.Writer, w *resp.Writer, path, reply string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("opening snapshot for full resync: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("reading snapshot size: %w", err)
+	}
+
+	if err := w.WriteSimpleString(reply); err != nil {
+		return fmt.Errorf("writing FULLRESYNC reply: %w", err)
+	}
+	if _, err := fmt.Fprintf(conn, "$%d\r\n", info.Size()); err != nil {
+		return fmt.Errorf("writing RDB header: %w", err)
+	}
+	if _, err := io.Copy(conn, f); err != nil {
+		return fmt.Errorf("writing RDB payload: %w", err)
+	}
+	if _, err := io.WriteString(conn, "\r\n"); err != nil {
+		return fmt.Errorf("writing RDB terminator: %w", err)
+	}
+	return nil
 }

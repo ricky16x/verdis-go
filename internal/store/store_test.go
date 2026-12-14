@@ -57,3 +57,40 @@ func TestSetStringWithTTLAndFlush(t *testing.T) {
 		t.Fatalf("expected empty store after Flush, got %d", s.Len())
 	}
 }
+
+// The TTL index must agree with the data whichever way a TTL is set or lost.
+func TestVolatileIndexMatchesData(t *testing.T) {
+	s := New()
+	soon := time.Now().Add(time.Hour)
+	ops := []func(k string){
+		func(k string) { s.SetStringWithTTL(k, "1", soon) },
+		func(k string) { s.SetTTL(k, soon) },
+		func(k string) { s.SetTTL(k, time.Now().Add(-time.Second)) },
+		func(k string) { s.SetString(k, "1") },
+		func(k string) { s.SetStringKeepTTL(k, "2") },
+		func(k string) { _, _ = s.Incr(k, 1) },
+		func(k string) { _, _, _ = s.GetSet(k, "3") },
+		func(k string) { s.Persist(k) },
+		func(k string) { s.Delete(k) },
+		func(k string) { s.RemoveIfExpired(k) },
+		func(k string) { _, _ = s.RPush(k, "a") },
+		func(k string) { _, _ = s.LPop(k, 9) },
+	}
+	for i := 0; i < 20000; i++ {
+		ops[(i*7919+i/13)%len(ops)](fmt.Sprint("k", i%37))
+		for _, sh := range s.shards {
+			want := 0
+			for k, e := range sh.data {
+				if !e.ExpiresAt.IsZero() {
+					want++
+					if _, ok := sh.volatile[k]; !ok {
+						t.Fatalf("step %d: %s has a TTL but isn't indexed", i, k)
+					}
+				}
+			}
+			if want != len(sh.volatile) {
+				t.Fatalf("step %d: %d keys with a TTL, %d indexed", i, want, len(sh.volatile))
+			}
+		}
+	}
+}

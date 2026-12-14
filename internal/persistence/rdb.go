@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	"verdis-go/internal/command"
 	"verdis-go/internal/resp"
@@ -14,13 +15,15 @@ import (
 // SaveRDB writes a point-in-time snapshot of s to path atomically via a
 // unique temp file + rename.
 func SaveRDB(path string, s *store.Store) error {
-	return SaveSnapshotRDB(path, s.Snapshot())
+	return SaveRDBAt(path, s, func(fn func()) { fn() }, nil)
 }
 
-// SaveSnapshotRDB writes a pre-captured Snapshot to path atomically via
-// a unique temp file + rename.
-func SaveSnapshotRDB(path string, entries []store.EntrySnapshot) error {
-	return saveSnapshot(path, entries, false)
+// SaveRDBAt is SaveRDB for use while clients are writing. See
+// store.StreamSnapshot for freeze and onStart.
+func SaveRDBAt(path string, s *store.Store, freeze func(fn func()), onStart func()) error {
+	return saveSnapshot(path, false, func(emit func([]store.EntrySnapshot) error) error {
+		return s.StreamSnapshot(freeze, onStart, emit)
+	})
 }
 
 // maxArgsPerCommand splits large collections over several commands, keeping
@@ -39,7 +42,8 @@ func writeCollection(w *resp.Writer, name, key string, items []string) error {
 	return nil
 }
 
-func saveSnapshot(path string, entries []store.EntrySnapshot, withReset bool) error {
+// saveSnapshot writes the entries that stream emits to path.
+func saveSnapshot(path string, withReset bool, stream func(emit func([]store.EntrySnapshot) error) error) error {
 	dir := filepath.Dir(path)
 	base := filepath.Base(path)
 	f, err := os.CreateTemp(dir, base+".tmp-*")
@@ -49,46 +53,24 @@ func saveSnapshot(path string, entries []store.EntrySnapshot, withReset bool) er
 	tmpPath := f.Name()
 
 	w := resp.NewWriter(f)
+	err = nil
 	if withReset {
-		if err := writeCommand(w, resetCommand); err != nil {
-			f.Close()
-			os.Remove(tmpPath)
-			return fmt.Errorf("persistence: writing reset marker: %w", err)
-		}
+		err = writeCommand(w, resetCommand)
 	}
-
-	// Keys that expired since the snapshot was captured are still written:
-	// a later command in the AOF/replication stream may have extended them.
-	for _, snap := range entries {
-		var writeErr error
-		switch snap.Type {
-		case store.TypeString:
-			writeErr = writeCommand(w, "SET", snap.Key, snap.StrVal)
-		case store.TypeList:
-			writeErr = writeCollection(w, "RPUSH", snap.Key, snap.ListVal)
-		case store.TypeHash:
-			pairs := make([]string, 0, len(snap.HashVal)*2)
-			for fk, fv := range snap.HashVal {
-				pairs = append(pairs, fk, fv)
+	if err == nil {
+		err = stream(func(batch []store.EntrySnapshot) error {
+			for _, snap := range batch {
+				if err := writeEntry(w, snap); err != nil {
+					return fmt.Errorf("key %q: %w", snap.Key, err)
+				}
 			}
-			writeErr = writeCollection(w, "HSET", snap.Key, pairs)
-		case store.TypeSet:
-			writeErr = writeCollection(w, "SADD", snap.Key, snap.SetVal)
-		}
-		if writeErr != nil {
-			f.Close()
-			os.Remove(tmpPath)
-			return fmt.Errorf("persistence: writing RDB entry for key %q: %w", snap.Key, writeErr)
-		}
-
-		if !snap.ExpiresAt.IsZero() {
-			ms := snap.ExpiresAt.UnixMilli()
-			if err := writeCommand(w, "PEXPIREAT", snap.Key, fmt.Sprintf("%d", ms)); err != nil {
-				f.Close()
-				os.Remove(tmpPath)
-				return fmt.Errorf("persistence: writing RDB TTL for key %q: %w", snap.Key, err)
-			}
-		}
+			return nil
+		})
+	}
+	if err != nil {
+		f.Close()
+		os.Remove(tmpPath)
+		return fmt.Errorf("persistence: writing snapshot: %w", err)
 	}
 
 	if err := w.Flush(); err != nil {
@@ -112,6 +94,30 @@ func saveSnapshot(path string, entries []store.EntrySnapshot, withReset bool) er
 	}
 	syncDir(dir)
 	return nil
+}
+
+// writeEntry writes the commands that recreate one key. An expired key is
+// written too: a later command in the AOF/replication stream may extend it.
+func writeEntry(w *resp.Writer, snap store.EntrySnapshot) error {
+	var err error
+	switch snap.Type {
+	case store.TypeString:
+		err = writeCommand(w, "SET", snap.Key, snap.StrVal)
+	case store.TypeList:
+		err = writeCollection(w, "RPUSH", snap.Key, snap.ListVal)
+	case store.TypeHash:
+		pairs := make([]string, 0, len(snap.HashVal)*2)
+		for f, v := range snap.HashVal {
+			pairs = append(pairs, f, v)
+		}
+		err = writeCollection(w, "HSET", snap.Key, pairs)
+	case store.TypeSet:
+		err = writeCollection(w, "SADD", snap.Key, snap.SetVal)
+	}
+	if err == nil && !snap.ExpiresAt.IsZero() {
+		err = writeCommand(w, "PEXPIREAT", snap.Key, strconv.FormatInt(snap.ExpiresAt.UnixMilli(), 10))
+	}
+	return err
 }
 
 // LoadRDB reads the snapshot at path and replays it through disp/ctx to

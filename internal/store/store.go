@@ -51,6 +51,8 @@ type Entry struct {
 	Type      DataType
 	Value     interface{}
 	ExpiresAt time.Time // zero value means "no expiry"
+
+	epoch uint64 // see shardSnapshot
 }
 
 func (e *Entry) hasExpired(now time.Time) bool {
@@ -63,6 +65,36 @@ func (e *Entry) hasExpired(now time.Time) bool {
 type shard struct {
 	mu   sync.RWMutex
 	data map[string]*Entry
+	snap shardSnapshot
+
+	// volatile holds the keys that have a TTL, so the sweeper needn't scan
+	// the whole keyspace. Kept up to date by put, remove and setExpiry.
+	volatile map[string]struct{}
+}
+
+func newShard() *shard {
+	return &shard{data: make(map[string]*Entry), volatile: make(map[string]struct{})}
+}
+
+// put stores e under key, marking it as newer than any running snapshot.
+func (sh *shard) put(key string, e *Entry) {
+	e.epoch = sh.snap.epoch
+	sh.data[key] = e
+	sh.setExpiry(key, e, e.ExpiresAt)
+}
+
+func (sh *shard) remove(key string) {
+	delete(sh.data, key)
+	delete(sh.volatile, key)
+}
+
+func (sh *shard) setExpiry(key string, e *Entry, at time.Time) {
+	e.ExpiresAt = at
+	if at.IsZero() {
+		delete(sh.volatile, key)
+	} else {
+		sh.volatile[key] = struct{}{}
+	}
 }
 
 // numShards controls the granularity of locking. Higher = less
@@ -79,6 +111,7 @@ type Store struct {
 
 	onExpire      func(key string)
 	passiveExpiry atomic.Bool
+	snapshotMu    sync.Mutex // held while a snapshot is streaming
 }
 
 // SetOnExpire registers a callback invoked whenever an expired key is
@@ -110,7 +143,7 @@ func (s *Store) PassiveExpiry() bool {
 func New() *Store {
 	s := &Store{}
 	for i := range s.shards {
-		s.shards[i] = &shard{data: make(map[string]*Entry)}
+		s.shards[i] = newShard()
 	}
 	return s
 }
@@ -145,10 +178,11 @@ func (s *Store) getForWrite(sh *shard, key string) *Entry {
 	if !ok {
 		return nil
 	}
+	sh.preserve(key, e)
 	if s.passiveExpiry.Load() || !e.hasExpired(time.Now()) {
 		return e
 	}
-	delete(sh.data, key)
+	sh.remove(key)
 	if s.onExpire != nil {
 		s.onExpire(key)
 	}
@@ -176,7 +210,10 @@ func (s *Store) set(key string, entry *Entry) {
 	sh := s.shardFor(key)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-	sh.data[key] = entry
+	if old, ok := sh.data[key]; ok {
+		sh.preserve(key, old)
+	}
+	sh.put(key, entry)
 }
 
 // mutate runs fn with exclusive access to key's current entry (nil if
@@ -198,10 +235,10 @@ func (s *Store) mutate(key string, fn func(cur *Entry) (next *Entry, err error))
 		return err
 	}
 	if next == nil {
-		delete(sh.data, key)
+		sh.remove(key)
 		return nil
 	}
-	sh.data[key] = next
+	sh.put(key, next)
 	return nil
 }
 
@@ -214,7 +251,7 @@ func (s *Store) Delete(key string) bool {
 	if s.getForWrite(sh, key) == nil {
 		return false
 	}
-	delete(sh.data, key)
+	sh.remove(key)
 	return true
 }
 
@@ -233,65 +270,9 @@ func (s *Store) Flush() {
 	for _, sh := range s.shards {
 		sh.mu.Lock()
 		sh.data = make(map[string]*Entry)
+		sh.volatile = make(map[string]struct{})
 		sh.mu.Unlock()
 	}
-}
-
-// EntrySnapshot is a race-free, point-in-time copy of a single live
-// key's value and expiration metadata, used by RDB snapshotting.
-type EntrySnapshot struct {
-	Key       string
-	Type      DataType
-	StrVal    string
-	ListVal   []string
-	HashVal   map[string]string
-	SetVal    []string
-	ExpiresAt time.Time
-}
-
-// Snapshot returns a race-free copy of all live entries across all
-// shards. Each shard is read-locked only long enough to copy its live
-// entries. Under passive expiry, expired keys are included: the command log
-// being applied may still extend them.
-func (s *Store) Snapshot() []EntrySnapshot {
-	now := time.Now()
-	var out []EntrySnapshot
-	for _, sh := range s.shards {
-		sh.mu.RLock()
-		for k, e := range sh.data {
-			if e.hasExpired(now) && !s.PassiveExpiry() {
-				continue
-			}
-			snap := EntrySnapshot{
-				Key:       k,
-				Type:      e.Type,
-				ExpiresAt: e.ExpiresAt,
-			}
-			switch e.Type {
-			case TypeString:
-				snap.StrVal = e.Value.(string)
-			case TypeList:
-				snap.ListVal = e.Value.(*list).toSlice()
-			case TypeHash:
-				src := e.Value.(map[string]string)
-				cp := make(map[string]string, len(src))
-				for fk, fv := range src {
-					cp[fk] = fv
-				}
-				snap.HashVal = cp
-			case TypeSet:
-				src := e.Value.(map[string]struct{})
-				cp := make([]string, 0, len(src))
-				for m := range src {
-					cp = append(cp, m)
-				}
-				snap.SetVal = cp
-			}
-			out = append(out, snap)
-		}
-		sh.mu.RUnlock()
-	}
-	return out
 }
 
 // Keys returns a snapshot of all live (non-expired) keys in the store.
@@ -341,7 +322,7 @@ func (s *Store) SetTTL(key string, at time.Time) bool {
 	if e == nil {
 		return false
 	}
-	e.ExpiresAt = at
+	sh.setExpiry(key, e, at)
 	return true
 }
 
@@ -355,7 +336,7 @@ func (s *Store) Persist(key string) bool {
 	if e == nil || e.ExpiresAt.IsZero() {
 		return false
 	}
-	e.ExpiresAt = time.Time{}
+	sh.setExpiry(key, e, time.Time{})
 	return true
 }
 
@@ -383,8 +364,8 @@ func (s *Store) ExpiredKeys() []string {
 	var out []string
 	for _, sh := range s.shards {
 		sh.mu.RLock()
-		for k, e := range sh.data {
-			if e.hasExpired(now) {
+		for k := range sh.volatile {
+			if sh.data[k].hasExpired(now) {
 				out = append(out, k)
 			}
 		}

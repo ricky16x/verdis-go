@@ -147,9 +147,13 @@ func (a *AOF) syncLoop() {
 	for {
 		select {
 		case <-ticker.C:
+			// Sync without the lock, or every write would stall behind the
+			// disk. If a rewrite swaps and closes the file meanwhile, the
+			// error is harmless: the replacement is synced next time.
 			a.mu.Lock()
-			a.file.Sync()
+			f := a.file
 			a.mu.Unlock()
+			_ = f.Sync()
 		case <-a.stopCh:
 			return
 		}
